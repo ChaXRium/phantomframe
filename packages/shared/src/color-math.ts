@@ -35,6 +35,45 @@ export function toSrgbRgb(r: number, g: number, b: number): [number, number, num
 }
 
 /**
+ * Pre-computed 256-entry sRGB u8 -> Linear-light lookup table.
+ * Matches exact IEC 61966-2-1 EOTF within Float32 precision (< 1e-6) with zero Math.pow() calls.
+ */
+export const SRGB_U8_TO_LINEAR = new Float32Array(256);
+for (let i = 0; i < 256; i++) {
+  SRGB_U8_TO_LINEAR[i] = toLinear(i / 255);
+}
+
+/**
+ * Pre-computed 4096-entry Linear-light [0, 1] -> sRGB u8 [0, 255] lookup table.
+ * Max slope of sRGB inverse EOTF is 12.92 near 0, so step 1/4095 yields <= 0.402 LSB
+ * table spacing error, guaranteeing |fastToSrgbU8(L) - Math.round(toSrgb(L) * 255)| <= 1
+ * across the entire [0, 1] domain.
+ */
+export const LINEAR_TO_SRGB_U8 = new Uint8Array(4096);
+for (let i = 0; i < 4096; i++) {
+  LINEAR_TO_SRGB_U8[i] = Math.round(toSrgb(i / 4095) * 255);
+}
+
+/**
+ * Fast O(1) lookup converting an 8-bit sRGB channel [0..255] to linear light [0..1].
+ */
+export function fastToLinearU8(u8: number): number {
+  if (u8 <= 0) return SRGB_U8_TO_LINEAR[0];
+  if (u8 >= 255) return SRGB_U8_TO_LINEAR[255];
+  return SRGB_U8_TO_LINEAR[u8 | 0];
+}
+
+/**
+ * Fast O(1) lookup converting a linear-light value [0..1] to 8-bit sRGB [0..255]
+ * within ±1 LSB of exact IEC 61966-2-1 inverse EOTF.
+ */
+export function fastToSrgbU8(linear: number): number {
+  if (linear <= 0) return 0;
+  if (linear >= 1) return 255;
+  return LINEAR_TO_SRGB_U8[(linear * 4095 + 0.5) | 0];
+}
+
+/**
  * Compresses linear luminance into [eps, 1 - eps] to guarantee symmetric headroom
  * near pure black and pure white.
  */

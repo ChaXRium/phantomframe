@@ -1,11 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import {
+  FRAME_FLAG_COMPRESSED,
+  FRAME_FLAG_NONE,
   FRAME_HEADER_BYTES,
   FrameOpcode,
+  LINEAR_TO_SRGB_U8,
   PROTOCOL_MAGIC_0,
   PROTOCOL_MAGIC_1,
   REC709_LUMA,
+  SRGB_U8_TO_LINEAR,
+  type SessionInitResponse,
+  type ShareConfig,
   U_BY,
+  type WirePerformanceStats,
   applyPedestal,
   applyStreamMask,
   base64UrlToBytes,
@@ -15,6 +22,8 @@ import {
   decodeFrame,
   encodeFrame,
   encodeTileLutRgba,
+  fastToLinearU8,
+  fastToSrgbU8,
   generateTilePermutation,
   hashStringToSeed,
   invertTilePermutation,
@@ -96,12 +105,39 @@ describe('@phantomframe/shared color-math', () => {
     expect(isSaturatedRed(0.5, 0.5, 0.5)).toBe(false);
     expect(isSaturatedRed(0.0, 0.0, 0.0)).toBe(false);
   });
+
+  it('verifies fast LUT color math accuracy within <1e-6 (linear) and <=1 LSB (sRGB)', () => {
+    expect(SRGB_U8_TO_LINEAR.length).toBe(256);
+    expect(LINEAR_TO_SRGB_U8.length).toBe(4096);
+
+    for (let i = 0; i < 256; i++) {
+      const exact = toLinear(i / 255);
+      const fast = fastToLinearU8(i);
+      expect(Math.abs(fast - exact)).toBeLessThan(1e-6);
+      expect(SRGB_U8_TO_LINEAR[i]).toBe(fast);
+    }
+    expect(fastToLinearU8(-10)).toBe(0);
+    expect(fastToLinearU8(300)).toBe(1);
+
+    // Dense 10,001-point sweep across [0, 1] including dark shadow slope near 0
+    for (let k = 0; k <= 10_000; k++) {
+      const L = k / 10_000;
+      const exactU8 = Math.round(toSrgb(L) * 255);
+      const fastU8 = fastToSrgbU8(L);
+      expect(Math.abs(fastU8 - exactU8)).toBeLessThanOrEqual(1);
+    }
+    expect(fastToSrgbU8(-0.5)).toBe(0);
+    expect(fastToSrgbU8(1.5)).toBe(255);
+  });
 });
 
 describe('@phantomframe/shared protocol', () => {
-  it('encodes and decodes binary frames cleanly', () => {
+  it('encodes and decodes binary frames cleanly including compression flags', () => {
+    expect(FRAME_FLAG_NONE).toBe(0x00);
+    expect(FRAME_FLAG_COMPRESSED).toBe(0x01);
+
     const payload = new Uint8Array([1, 2, 3, 4, 250, 255]);
-    const encoded = encodeFrame(FrameOpcode.SHARE_CHUNK, payload, 42, 0x03);
+    const encoded = encodeFrame(FrameOpcode.SHARE_CHUNK, payload, 42, FRAME_FLAG_COMPRESSED);
 
     expect(encoded.byteLength).toBe(FRAME_HEADER_BYTES + payload.byteLength);
     expect(encoded[0]).toBe(PROTOCOL_MAGIC_0);
@@ -109,9 +145,39 @@ describe('@phantomframe/shared protocol', () => {
 
     const decoded = decodeFrame(encoded);
     expect(decoded.opcode).toBe(FrameOpcode.SHARE_CHUNK);
-    expect(decoded.flags).toBe(0x03);
+    expect(decoded.flags).toBe(FRAME_FLAG_COMPRESSED);
     expect(decoded.seq).toBe(42);
     expect(Array.from(decoded.payload)).toEqual(Array.from(payload));
+
+    const v2Cfg: ShareConfig = {
+      mode: 'spatial-temporal-split',
+      shareCount: 2,
+      alphaL: 0.4,
+      alphaC: 0.85,
+      epsilon: 0.06,
+      tileGrid: { cols: 8, rows: 8 },
+      safeMode: false,
+      redFlashGuard: true,
+      attentionLock: true,
+      touchHoldReveal: false,
+      apertureEnabled: true,
+      apertureRadius: 0.25,
+      randomizedPhase: true,
+    };
+    const perfStats: WirePerformanceStats = {
+      serverSplitMs: 4.2,
+      rawBytes: 1_310_720,
+      wireBytes: 240_000,
+      compressionRatio: 5.461,
+      compressed: true,
+    };
+    const initResp: Partial<SessionInitResponse> = {
+      supportsCompression: true,
+      serverSplitMs: perfStats.serverSplitMs,
+    };
+    expect(v2Cfg.randomizedPhase).toBe(true);
+    expect(initResp.supportsCompression).toBe(true);
+    expect(perfStats.compressionRatio).toBeGreaterThan(1);
   });
 
   it('rejects invalid magic, truncated frames, and unknown opcodes', () => {

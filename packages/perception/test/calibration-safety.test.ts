@@ -86,7 +86,12 @@ describe('@phantomframe/perception RefreshCalibrator & ExposureBalancedClock', (
   });
 
   it('balances signed exposure across dropped frames and rotates uvJitter for LCD DC-balance', () => {
-    const clock = new ExposureBalancedClock({ shareCount: 2, jitterPeriodPairs: 60, seed: 42 });
+    const clock = new ExposureBalancedClock({
+      shareCount: 2,
+      jitterPeriodPairs: 60,
+      seed: 42,
+      randomizedPhase: false,
+    });
     const dt = 1000 / 60;
 
     // Frame 0: +1
@@ -139,7 +144,11 @@ describe('@phantomframe/perception RefreshCalibrator & ExposureBalancedClock', (
   });
 
   it('supports exposure-balanced 3-share cycling and adaptive refresh presets', () => {
-    const clock3 = new ExposureBalancedClock({ shareCount: 3, jitterPeriodPairs: 10 });
+    const clock3 = new ExposureBalancedClock({
+      shareCount: 3,
+      jitterPeriodPairs: 10,
+      randomizedPhase: false,
+    });
     const dt = 1000 / 144;
     const indices: number[] = [];
     for (let i = 0; i < 6; i++) {
@@ -163,6 +172,68 @@ describe('@phantomframe/perception RefreshCalibrator & ExposureBalancedClock', (
     const p240 = getAdaptivePreset(240);
     expect(p240.zeroLeakageUnlocked).toBe(true);
     expect(p240.alphaL).toBe(1.0);
+  });
+
+  it('defaults to Zero-DC Balanced Pair Shuffle (randomizedPhase: true) with exact zero DC bias and non-periodic phase', () => {
+    const clock2 = new ExposureBalancedClock({ shareCount: 2, seed: 2026 });
+    expect(clock2.isRandomizedPhase()).toBe(true);
+
+    const dt = 1000 / 120;
+    const seq: number[] = [];
+    const phases: number[] = [];
+    let pair01Count = 0;
+    let pair10Count = 0;
+    let consecutiveSame = 0;
+    let maxRun = 1;
+    let curRun = 1;
+
+    for (let i = 0; i < 200; i++) {
+      const tick = clock2.tick(i * dt, dt);
+      seq.push(tick.shareIndex);
+      phases.push(tick.phase);
+      if (i > 0) {
+        if (seq[i] === seq[i - 1]) {
+          consecutiveSame++;
+          curRun++;
+          if (curRun > maxRun) maxRun = curRun;
+        } else {
+          curRun = 1;
+        }
+      }
+    }
+
+    // Every 2-frame pair must contain exactly one 0 and one 1 (exact zero DC bias every pair!)
+    let cumulativePhase = 0;
+    for (let p = 0; p < 100; p++) {
+      const a = seq[p * 2];
+      const b = seq[p * 2 + 1];
+      expect(a + b).toBe(1);
+      cumulativePhase += phases[p * 2] + phases[p * 2 + 1];
+      expect(cumulativePhase).toBe(0);
+      if (a === 0 && b === 1) pair01Count++;
+      else pair10Count++;
+    }
+
+    // Both pair orderings must appear -> non-periodic sequence breaking 30/60fps phase-lock
+    expect(pair01Count).toBeGreaterThan(25);
+    expect(pair10Count).toBeGreaterThan(25);
+    expect(consecutiveSame).toBeGreaterThan(20);
+    // Max run length never exceeds 2 frames under steady cadence
+    expect(maxRun).toBe(2);
+
+    // Verify N=3 shuffled permutations maintain exact zero exposure drift every 3 frames
+    const clock3 = new ExposureBalancedClock({ shareCount: 3, seed: 2026 });
+    const seq3: number[] = [];
+    const distinctPerms = new Set<string>();
+    for (let i = 0; i < 90; i++) {
+      seq3.push(clock3.tick(i * dt, dt).shareIndex);
+    }
+    for (let c = 0; c < 30; c++) {
+      const triple = seq3.slice(c * 3, c * 3 + 3);
+      distinctPerms.add(triple.join(','));
+      expect([...triple].sort()).toEqual([0, 1, 2]);
+    }
+    expect(distinctPerms.size).toBeGreaterThanOrEqual(4);
   });
 });
 

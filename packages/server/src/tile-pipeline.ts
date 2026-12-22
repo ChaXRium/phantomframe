@@ -1,18 +1,15 @@
+import { performance } from 'node:perf_hooks';
 import {
   type ProtectionMode,
   type ShareConfig,
   type TileGrid,
+  type WirePerformanceStats,
   encodeTileLutRgba,
   generateTilePermutation,
   hashStringToSeed,
   invertTilePermutation,
 } from '@phantomframe/shared';
-import {
-  embedForensicWatermark,
-  renderWatermarkMask,
-  splitImageToShares,
-  watermarkMaskToRgba,
-} from '@phantomframe/perception';
+import { splitImageToShares } from '@phantomframe/perception';
 
 export interface TilePipelineSessionInput {
   sessionId?: string;
@@ -22,6 +19,9 @@ export interface TilePipelineSessionInput {
 }
 
 export interface PrepareProtectedAssetOptions {
+  /** Pre-converted linear-light RGB buffer (`width * height * 3`) to skip sRGB->Linear decode. */
+  linearRgb?: Float32Array;
+  /** @deprecated Forensic watermark CPU pass is disabled on the fast hot path. */
   forensicStrength?: number;
   decoyRgba?: Uint8Array;
 }
@@ -29,7 +29,10 @@ export interface PrepareProtectedAssetOptions {
 export interface PreparedProtectedAsset {
   scrambledShares: Uint8Array[];
   tileLutRgba: Uint8Array;
+  /** Empty 0-byte buffer in watermark-free v2 pipeline (no watermark allocation or transfer). */
   watermarkRgba: Uint8Array;
+  /** Server-side share splitting + tile scrambling duration in milliseconds. */
+  serverSplitMs: number;
   effectiveAlphaL: number;
   effectiveAlphaC: number;
   shareCount: number;
@@ -39,6 +42,84 @@ export interface PreparedProtectedAsset {
   tileGrid: TileGrid;
   permutation: Uint16Array;
   inversePermutation: Uint16Array;
+}
+
+export interface CachedWireShares {
+  compressed: boolean;
+  maskedShares: Uint8Array[];
+  stats: WirePerformanceStats;
+}
+
+export interface SessionShareCacheEntry {
+  sessionId: string;
+  epoch: number;
+  prepared: PreparedProtectedAsset;
+  wireRaw?: CachedWireShares;
+  wireCompressed?: CachedWireShares;
+}
+
+const EMPTY_WATERMARK_RGBA = new Uint8Array(0);
+
+/**
+ * Fast bounded O(1) LRU cache keyed by `(sessionId, epoch)` so WebSocket streaming and
+ * HTTP chunk fallback never re-split or re-compress the same session epoch twice.
+ */
+export class SessionShareCache {
+  private readonly maxEntries: number;
+  private readonly entries = new Map<string, SessionShareCacheEntry>();
+
+  constructor(maxEntries = 128) {
+    this.maxEntries = Math.max(1, Math.floor(maxEntries));
+  }
+
+  private static makeKey(sessionId: string, epoch: number): string {
+    return `${sessionId}:${epoch}`;
+  }
+
+  get(sessionId: string, epoch: number): SessionShareCacheEntry | undefined {
+    const key = SessionShareCache.makeKey(sessionId, epoch);
+    const entry = this.entries.get(key);
+    if (!entry) return undefined;
+    // Promote to most-recently-used tail in O(1)
+    this.entries.delete(key);
+    this.entries.set(key, entry);
+    return entry;
+  }
+
+  set(sessionId: string, epoch: number, prepared: PreparedProtectedAsset): SessionShareCacheEntry {
+    const key = SessionShareCache.makeKey(sessionId, epoch);
+    const entry: SessionShareCacheEntry = { sessionId, epoch, prepared };
+    if (this.entries.has(key)) {
+      this.entries.delete(key);
+    }
+    this.entries.set(key, entry);
+    while (this.entries.size > this.maxEntries) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.entries.delete(oldestKey);
+    }
+    return entry;
+  }
+
+  evictSession(sessionId: string): number {
+    const prefix = `${sessionId}:`;
+    let removed = 0;
+    for (const key of Array.from(this.entries.keys())) {
+      if (key.startsWith(prefix)) {
+        this.entries.delete(key);
+        removed++;
+      }
+    }
+    return removed;
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
 }
 
 function validateTileGrid(
@@ -70,13 +151,11 @@ function validateTileGrid(
 }
 
 /**
- * Scrambles an RGBA8 buffer spatially across a `cols x rows` tile grid according to `perm`.
+ * Scrambles an RGBA8 buffer spatially across a `cols x rows` tile grid according to `perm`
+ * using row-by-row `TypedArray.set(subarray)` native memcpy slices (`tileW * 4` bytes/row).
  *
  * Placement invariant (matches `encodeTileLutRgba(invertTilePermutation(perm), cols, rows)`):
  *   `scrambled[scrTile] = original[perm[scrTile]]`
- * Equivalently, original tile `dstTile` is stored at scrambled tile `srcTile = invPerm[dstTile]`,
- * so a GPU shader reading `tileLut(dstCol, dstRow) -> (srcCol, srcRow)` recovers the exact
- * original tile when sampling the scrambled texture at `(srcCol, srcRow)`.
  */
 export function scrambleRgbaTiles(
   rgba: Uint8Array,
@@ -103,20 +182,18 @@ export function scrambleRgbaTiles(
 
   for (let scrIdx = 0; scrIdx < tileCount; scrIdx++) {
     const origIdx = perm[scrIdx];
-    const scrCol = scrIdx % cols;
-    const scrRow = Math.floor(scrIdx / cols);
-    const origCol = origIdx % cols;
-    const origRow = Math.floor(origIdx / cols);
+    const scrRow = (scrIdx / cols) | 0;
+    const scrCol = scrIdx - scrRow * cols;
+    const origRow = (origIdx / cols) | 0;
+    const origCol = origIdx - origRow * cols;
 
-    const srcBaseX = origCol * tileRowBytes;
-    const srcBaseY = origRow * tileH;
-    const dstBaseX = scrCol * tileRowBytes;
-    const dstBaseY = scrRow * tileH;
+    let srcOff = origRow * tileH * rowStride + origCol * tileRowBytes;
+    let dstOff = scrRow * tileH * rowStride + scrCol * tileRowBytes;
 
     for (let ty = 0; ty < tileH; ty++) {
-      const srcOff = (srcBaseY + ty) * rowStride + srcBaseX;
-      const dstOff = (dstBaseY + ty) * rowStride + dstBaseX;
       out.set(rgba.subarray(srcOff, srcOff + tileRowBytes), dstOff);
+      srcOff += rowStride;
+      dstOff += rowStride;
     }
   }
 
@@ -125,7 +202,7 @@ export function scrambleRgbaTiles(
 
 /**
  * Lossless CPU inverse of `scrambleRgbaTiles` using the exact RGBA8 `tileLutRgba`
- * produced by `encodeTileLutRgba(invPerm, cols, rows)` (identical lookup to the WebGL2 shader).
+ * produced by `encodeTileLutRgba(invPerm, cols, rows)` via row-by-row `TypedArray.set(subarray)`.
  */
 export function unscrambleRgbaTiles(
   scrambledRgba: Uint8Array,
@@ -166,18 +243,16 @@ export function unscrambleRgbaTiles(
       );
     }
 
-    const dstCol = dstIdx % cols;
-    const dstRow = Math.floor(dstIdx / cols);
+    const dstRow = (dstIdx / cols) | 0;
+    const dstCol = dstIdx - dstRow * cols;
 
-    const srcBaseX = srcCol * tileRowBytes;
-    const srcBaseY = srcRow * tileH;
-    const dstBaseX = dstCol * tileRowBytes;
-    const dstBaseY = dstRow * tileH;
+    let srcOff = srcRow * tileH * rowStride + srcCol * tileRowBytes;
+    let dstOff = dstRow * tileH * rowStride + dstCol * tileRowBytes;
 
     for (let ty = 0; ty < tileH; ty++) {
-      const srcOff = (srcBaseY + ty) * rowStride + srcBaseX;
-      const dstOff = (dstBaseY + ty) * rowStride + dstBaseX;
       out.set(scrambledRgba.subarray(srcOff, srcOff + tileRowBytes), dstOff);
+      srcOff += rowStride;
+      dstOff += rowStride;
     }
   }
 
@@ -185,12 +260,12 @@ export function unscrambleRgbaTiles(
 }
 
 /**
- * Full server-side anti-scraping & visual-cryptography preparation pipeline:
- * 1. Embeds persistent invisible spatial forensic watermark keyed by `session.forensicTag`.
- * 2. Renders session-specific diagonal temporal watermark mask.
- * 3. Splits image into N complementary linear-light shares via `@phantomframe/perception`.
- * 4. Scrambles every share spatially into `tileGrid.cols x tileGrid.rows` tiles and encodes
- *    the inverse tile lookup texture (`tileLutRgba`) for GPU unscrambling.
+ * High-speed watermark-free server-side protection pipeline:
+ * 1. Splits image directly into N complementary linear-light shares via `@phantomframe/perception`
+ *    (optionally reusing pre-decoded `linearRgb`, zero watermark rendering or forensic CPU passes).
+ * 2. Scrambles every share spatially into `tileGrid.cols x tileGrid.rows` tiles via native row
+ *    memcpy and encodes the inverse tile lookup texture (`tileLutRgba`) for GPU unscrambling.
+ * 3. Records high-resolution `serverSplitMs` timing.
  */
 export function prepareProtectedAsset(
   assetRgba: Uint8Array,
@@ -203,33 +278,18 @@ export function prepareProtectedAsset(
   const { cols, rows } = config.tileGrid;
   const { tileCount } = validateTileGrid(width, height, cols, rows);
 
-  // 1. Embed persistent spatial spread-spectrum forensic watermark
-  const forensicRgba = embedForensicWatermark(
-    assetRgba,
-    width,
-    height,
-    session.forensicTag,
-    opts?.forensicStrength ?? 0.022,
-  );
+  const t0 = performance.now();
 
-  // 2. Render session-specific diagonal temporal watermark mask
-  const watermarkText =
-    config.watermarkText && config.watermarkText.trim().length > 0
-      ? config.watermarkText.trim()
-      : `PHANTOMFRAME ${session.forensicTag}`;
-  const watermarkMask = renderWatermarkMask(width, height, watermarkText);
-  const watermarkRgba = watermarkMaskToRgba(watermarkMask, width, height);
-
-  // 3. Split into N complementary linear-light shares
+  // 1. Split directly into N complementary linear-light shares (zero watermark passes)
   const splitSeed =
     (session.streamSeed ^ hashStringToSeed(`split:${session.forensicTag}:${session.epoch}`)) >>> 0;
-  const splitResult = splitImageToShares(forensicRgba, width, height, config, {
+  const splitResult = splitImageToShares(assetRgba, width, height, config, {
     seed: splitSeed,
-    watermarkMask,
+    ...(opts?.linearRgb ? { linearRgb: opts.linearRgb } : {}),
     ...(opts?.decoyRgba ? { decoyRgba: opts.decoyRgba } : {}),
   });
 
-  // 4. Scramble every share across the tile grid and build inverse LUT texture
+  // 2. Scramble every share across the tile grid and build inverse LUT texture
   const tileSeed =
     (session.streamSeed ^ Math.imul(session.epoch + 1, 0x9e3779b1)) >>> 0;
   const permutation = generateTilePermutation(tileCount, tileSeed);
@@ -240,10 +300,13 @@ export function prepareProtectedAsset(
     scrambleRgbaTiles(share, width, height, cols, rows, permutation),
   );
 
+  const serverSplitMs = Math.round((performance.now() - t0) * 1000) / 1000;
+
   return {
     scrambledShares,
     tileLutRgba,
-    watermarkRgba,
+    watermarkRgba: EMPTY_WATERMARK_RGBA,
+    serverSplitMs,
     effectiveAlphaL: splitResult.effectiveAlphaL,
     effectiveAlphaC: splitResult.effectiveAlphaC,
     shareCount: splitResult.shareCount,

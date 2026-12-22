@@ -30,6 +30,10 @@ const BLOCK_LEVELS: readonly number[] = [
   15 / 15,
 ];
 
+const KERNEL_DX = [-1, 0, 1, -1, 0, 1, -1, 0, 1] as const;
+const KERNEL_DY = [-1, -1, -1, 0, 0, 0, 1, 1, 1] as const;
+const KERNEL_W = [1, 2, 1, 2, 4, 2, 1, 2, 1] as const;
+
 /**
  * Computes local 3x3 toroidal Gaussian low-pass weighted sum around (x, y).
  * Lower sum of squares across all pixels corresponds to higher-frequency blue-noise spectrum.
@@ -56,30 +60,12 @@ function localBlurAt(grid: Float32Array, x: number, y: number): number {
 }
 
 /**
- * Computes sum of squared 3x3 toroidal Gaussian low-pass energy over a small
- * neighborhood around (x, y) (radius 1 affects blur values within radius 1).
- */
-function neighborhoodEnergy(grid: Float32Array, x: number, y: number): number {
-  const mask = BLUE_NOISE_SIZE - 1;
-  let energy = 0;
-  for (let dy = -1; dy <= 1; dy++) {
-    const ny = (y + dy) & mask;
-    for (let dx = -1; dx <= 1; dx++) {
-      const nx = (x + dx) & mask;
-      const b = localBlurAt(grid, nx, ny);
-      energy += b * b;
-    }
-  }
-  return energy;
-}
-
-/**
  * Generates a deterministic, tileable 64x64 blue-noise spatial carrier in [-1, +1]
  * where EVERY aligned 4x4 block is strictly zero-mean (sum === 0, mean === 0).
  *
- * Uses intra-block Fisher–Yates initialization followed by toroidal Gaussian
- * low-pass energy minimization (preserving exact 4x4 block multiset and zero-mean
- * invariant while suppressing low-frequency clumping across 64x64 tile boundaries).
+ * Uses intra-block Fisher–Yates initialization followed by incremental O(1)-per-swap
+ * toroidal Gaussian low-pass energy minimization (preserving exact 4x4 block multiset
+ * and zero-mean invariant while suppressing low-frequency clumping across 64x64 wraps).
  */
 export function generateBlueNoise64(seed: number = DEFAULT_BLUE_NOISE_SEED): Float32Array {
   const rand = createPrng(seed >>> 0);
@@ -110,10 +96,17 @@ export function generateBlueNoise64(seed: number = DEFAULT_BLUE_NOISE_SEED): Flo
     }
   }
 
+  // Precompute 3x3 toroidal Gaussian blur buffer once for O(9) incremental swap energy updates.
+  const blur = new Float32Array(BLUE_NOISE_SIZE * BLUE_NOISE_SIZE);
+  for (let y = 0; y < BLUE_NOISE_SIZE; y++) {
+    const rowOff = y * BLUE_NOISE_SIZE;
+    for (let x = 0; x < BLUE_NOISE_SIZE; x++) {
+      blur[rowOff + x] = localBlurAt(grid, x, y);
+    }
+  }
+
   // 2. Toroidal blue-noise relaxation via intra-block swaps.
-  // Swapping two elements within the same 4x4 block preserves the exact zero-mean invariant
-  // of every 4x4 block while pushing spectral energy into high frequencies seamlessly across
-  // 64x64 wrap boundaries.
+  const mask = BLUE_NOISE_SIZE - 1;
   const passes = 3;
   for (let pass = 0; pass < passes; pass++) {
     for (let by = 0; by < blocksPerAxis; by++) {
@@ -121,28 +114,49 @@ export function generateBlueNoise64(seed: number = DEFAULT_BLUE_NOISE_SEED): Flo
       for (let bx = 0; bx < blocksPerAxis; bx++) {
         const baseX = bx * BLOCK_SIZE;
         for (let attempt = 0; attempt < 16; attempt++) {
-          const i1 = Math.floor(rand() * 16);
-          const i2 = Math.floor(rand() * 16);
+          const i1 = (rand() * 16) | 0;
+          const i2 = (rand() * 16) | 0;
           if (i1 === i2) continue;
 
           const x1 = baseX + (i1 & 3);
           const y1 = baseY + (i1 >>> 2);
           const x2 = baseX + (i2 & 3);
           const y2 = baseY + (i2 >>> 2);
-          const idx1 = y1 * BLUE_NOISE_SIZE + x1;
-          const idx2 = y2 * BLUE_NOISE_SIZE + x2;
+          const idx1 = (y1 << 6) | x1;
+          const idx2 = (y2 << 6) | x2;
 
-          const before = neighborhoodEnergy(grid, x1, y1) + neighborhoodEnergy(grid, x2, y2);
           const v1 = grid[idx1];
           const v2 = grid[idx2];
-          grid[idx1] = v2;
-          grid[idx2] = v1;
-          const after = neighborhoodEnergy(grid, x1, y1) + neighborhoodEnergy(grid, x2, y2);
+          const dv = v2 - v1;
 
-          if (after > before) {
-            // Revert swap if it increased low-frequency energy.
-            grid[idx1] = v1;
-            grid[idx2] = v2;
+          // Compute exact global energy change via telescoping blur updates over both 3x3 neighborhoods.
+          let deltaE = 0;
+          for (let k = 0; k < 9; k++) {
+            const p = (((y1 + KERNEL_DY[k]) & mask) << 6) | ((x1 + KERNEL_DX[k]) & mask);
+            const oldB = blur[p];
+            const newB = oldB + dv * KERNEL_W[k];
+            deltaE += newB * newB - oldB * oldB;
+            blur[p] = newB;
+          }
+          for (let k = 0; k < 9; k++) {
+            const p = (((y2 + KERNEL_DY[k]) & mask) << 6) | ((x2 + KERNEL_DX[k]) & mask);
+            const oldB = blur[p];
+            const newB = oldB - dv * KERNEL_W[k];
+            deltaE += newB * newB - oldB * oldB;
+            blur[p] = newB;
+          }
+
+          if (deltaE > 0) {
+            // Revert blur if swap increased low-frequency energy.
+            for (let k = 0; k < 9; k++) {
+              const p1 = (((y1 + KERNEL_DY[k]) & mask) << 6) | ((x1 + KERNEL_DX[k]) & mask);
+              blur[p1] -= dv * KERNEL_W[k];
+              const p2 = (((y2 + KERNEL_DY[k]) & mask) << 6) | ((x2 + KERNEL_DX[k]) & mask);
+              blur[p2] += dv * KERNEL_W[k];
+            }
+          } else {
+            grid[idx1] = v2;
+            grid[idx2] = v1;
           }
         }
       }

@@ -1,5 +1,5 @@
 import { PNG } from 'pngjs';
-import { type AssetInfo, createPrng } from '@phantomframe/shared';
+import { type AssetInfo, SRGB_U8_TO_LINEAR, createPrng } from '@phantomframe/shared';
 
 export const SAMPLE_ASSET_WIDTH = 512;
 export const SAMPLE_ASSET_HEIGHT = 320;
@@ -7,6 +7,24 @@ export const SAMPLE_ASSET_HEIGHT = 320;
 export interface StoredAsset {
   info: AssetInfo;
   rgba: Uint8Array;
+  /** Pre-computed linear RGB buffer (`width * height * 3`) eliminating per-request sRGB->Linear decode. */
+  linearRgb: Float32Array;
+}
+
+/**
+ * Converts an RGBA8 buffer to a packed linear-light Float32Array (`width * height * 3`)
+ * once at asset registration time using the pre-computed `SRGB_U8_TO_LINEAR` LUT.
+ */
+export function rgbaToLinearRgb(rgba: Uint8Array, width: number, height: number): Float32Array {
+  const pixelCount = width * height;
+  const linearRgb = new Float32Array(pixelCount * 3);
+  const lut = SRGB_U8_TO_LINEAR;
+  for (let i = 0, src = 0, dst = 0; i < pixelCount; i++, src += 4, dst += 3) {
+    linearRgb[dst] = lut[rgba[src]];
+    linearRgb[dst + 1] = lut[rgba[src + 1]];
+    linearRgb[dst + 2] = lut[rgba[src + 2]];
+  }
+  return linearRgb;
 }
 
 // ============================================================================
@@ -855,7 +873,8 @@ export class AssetRegistry {
         `Asset "${info.id}" RGBA buffer length (${rgba.byteLength}) must equal width*height*4 (${expected})`,
       );
     }
-    this.assets.set(info.id, { info: { ...info }, rgba });
+    const linearRgb = rgbaToLinearRgb(rgba, info.width, info.height);
+    this.assets.set(info.id, { info: { ...info }, rgba, linearRgb });
   }
 
   getAsset(id: string): StoredAsset | undefined {
