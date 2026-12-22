@@ -1,0 +1,68 @@
+export function detectReducedMotionPreference(): boolean {
+  try {
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    }
+  } catch {
+    // Ignore non-browser test environments
+  }
+  return false;
+}
+
+const KEY_CENC_BOXES = new Set([
+  'ftyp',
+  'moov',
+  'encv',
+  'sinf',
+  'tenc',
+  'pssh',
+  'moof',
+  'senc',
+  'mdat',
+]);
+
+/**
+ * Formats an `inspectIsoBoxes()` tree into a readable indented ASCII tree,
+ * highlighting key ISO BMFF / CENC DRM encryption boxes.
+ */
+export function formatIsoBoxTree(boxes: IsoBoxInfo[], depth = 0): string {
+  const lines: string[] = [];
+  for (const box of boxes) {
+    const indent = '  '.repeat(depth);
+    const marker = KEY_CENC_BOXES.has(box.type) ? '★' : '•';
+    const offsetHex = `0x${box.offset.toString(16).padStart(4, '0')}`;
+    lines.push(
+      `${indent}${marker} [${box.type}]  size=${box.size} B  offset=${offsetHex}  hdr=${box.headerSize} B`,
+    );
+    if (box.children && box.children.length > 0) {
+      lines.push(formatIsoBoxTree(box.children, depth + 1));
+    }
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Computes mean absolute RGB channel delta (0..255) between two equal-sized RGBA buffers.
+ * Quantifies how strongly a single-frame capture diverges from the fused retinal average.
+ */
+export function computeMeanRgbDelta(a: Uint8Array, b: Uint8Array): number {
+  const len = Math.min(a.byteLength, b.byteLength);
+  if (len < 4) return 0;
+  let sum = 0;
+  let count = 0;
+  for (let i = 0; i + 3 < len; i += 4) {
+    sum += Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]);
+    count += 3;
+  }
+  return count > 0 ? sum / count : 0;
+}
+
+export function formatTime(ts: number): string {
+  const d = new Date(ts);
+  return d.toLocaleTimeString(undefined, {
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}

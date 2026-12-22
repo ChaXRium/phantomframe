@@ -1,0 +1,27 @@
+import type { AssetInfo, ProtectionMode, ShareConfig } from '@phantomframe/shared';
+import type { IsoBoxInfo } from '@phantomframe/drm';
+
+export const OFFLINE_FALLBACK_ASSETS: AssetInfo[] = [
+  {
+    id: 'observatory',
+    title: 'Alpine Observatory',
+    width: 512,
+    height: 320,
+    description: 'High-contrast twilight mountain observatory with starfield and dome geometry.',
+  },
+  {
+    id: 'blueprint',
+    title: 'Optical Blueprint',
+    width: 512,
+    height: 320,
+    description: 'Fine-line CAD engineering schematic designed to stress temporal fusion & legibility.',
+  },
+  {
+    id: 'botanical',
+    title: 'Botanical Plate',
+    width: 512,
+    height: 320,
+    description: 'Rich natural pigments testing Rec.709 isoluminant Blue–Yellow metamer stability.',
+  },
+];
+
