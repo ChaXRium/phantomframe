@@ -1,7 +1,10 @@
+import { deflateRawSync } from 'node:zlib';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  FRAME_FLAG_COMPRESSED,
   FrameOpcode,
   type SessionInitResponse,
+  type WirePerformanceStats,
   applyStreamMask,
   decodeFrame,
   encodeFrame,
@@ -10,6 +13,7 @@ import {
   type HandshakeMeta,
   PhantomStreamClient,
   type WebSocketLike,
+  decompressDeflateRaw,
 } from '../src/stream-client.js';
 
 const enc = new TextEncoder();
@@ -71,24 +75,42 @@ const SAMPLE_SESSION: SessionInitResponse = {
   shareCount: 2,
   width: 4,
   height: 4,
+  supportsCompression: true,
+  serverSplitMs: 3.4,
 };
 
 describe('PhantomStreamClient', () => {
-  it('decodes binary WS HANDSHAKE_META, TILE_LUT, SHARE_CHUNK, WATERMARK_PLANE, ROTATE_EPOCH, REVOKE and sends CLIENT_TELEMETRY', async () => {
+  it('decompressDeflateRaw round-trips large buffers (> 64KB) bit-exactly without deadlocking', async () => {
+    const raw = new Uint8Array(128 * 1024);
+    for (let i = 0; i < raw.length; i++) {
+      raw[i] = ((i * 13) ^ (i >>> 5)) & 0xff;
+    }
+    const compressed = new Uint8Array(deflateRawSync(raw, { level: 1 }));
+    const restored = await decompressDeflateRaw(compressed);
+    expect(restored).toEqual(raw);
+  });
+
+  it('decodes compressed SHARE_CHUNK WS frames (FRAME_FLAG_COMPRESSED), tracks WirePerformanceStats, and advertises supportsCompression', async () => {
     const mockWs = new MockWebSocket();
     const receivedMeta: HandshakeMeta[] = [];
+    const receivedStats: WirePerformanceStats[] = [];
     const receivedLut: Uint8Array[] = [];
     const receivedShares = new Map<number, Uint8Array>();
-    const receivedWatermarks: Uint8Array[] = [];
     const receivedEpochs: number[] = [];
     const receivedRevokes: string[] = [];
 
-    const mockFetch = vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      statusText: 'OK',
-      json: async () => SAMPLE_SESSION,
-    })) as unknown as typeof fetch;
+    let capturedInitBody: Record<string, unknown> | null = null;
+    const mockFetch = vi.fn(async (_url: string | URL, init?: RequestInit) => {
+      if (typeof init?.body === 'string') {
+        capturedInitBody = JSON.parse(init.body) as Record<string, unknown>;
+      }
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        json: async () => SAMPLE_SESSION,
+      };
+    }) as unknown as typeof fetch;
 
     const client = new PhantomStreamClient({
       apiBaseUrl: 'http://localhost:3001',
@@ -99,9 +121,9 @@ describe('PhantomStreamClient', () => {
       },
       callbacks: {
         onHandshakeMeta: (m) => receivedMeta.push(m),
+        onWireStats: (s) => receivedStats.push(s),
         onTileLut: ({ lut }) => receivedLut.push(lut),
         onShareChunk: ({ shareIndex, rgba }) => receivedShares.set(shareIndex, rgba),
-        onWatermarkPlane: ({ rgba }) => receivedWatermarks.push(rgba),
         onRotateEpoch: ({ epoch }) => receivedEpochs.push(epoch),
         onRevoke: ({ reason }) => receivedRevokes.push(reason),
       },
@@ -109,6 +131,7 @@ describe('PhantomStreamClient', () => {
 
     const sess = await client.initSession({ assetId: 'observatory' });
     expect(sess.sessionId).toBe('sess-001');
+    expect(capturedInitBody?.supportsCompression).toBe(true);
 
     const transport = await client.connect(sess);
     expect(transport).toBe('websocket');
@@ -117,8 +140,8 @@ describe('PhantomStreamClient', () => {
     const meta: HandshakeMeta = {
       sessionId: 'sess-001',
       assetId: 'observatory',
-      width: 4,
-      height: 4,
+      width: 64,
+      height: 32,
       shareCount: 2,
       tileGrid: { cols: 2, rows: 2 },
       streamSeed: seed,
@@ -127,46 +150,64 @@ describe('PhantomStreamClient', () => {
       effectiveAlphaL: 0.18,
       effectiveAlphaC: 0.85,
       epoch: 1,
+      serverSplitMs: 3.42,
+      rawBytes: 16384,
+      wireBytes: 6820,
+      compressionRatio: 2.402,
+      compressed: true,
     };
 
-    // 1. HANDSHAKE_META
-    mockWs.emit('message', {
-      data: encodeFrame(FrameOpcode.HANDSHAKE_META, enc.encode(JSON.stringify(meta)), 1)
-        .buffer,
-    });
-    await Promise.resolve();
+    // 1. HANDSHAKE_META with WirePerformanceStats
+    await client.handleBinaryFrame(
+      encodeFrame(FrameOpcode.HANDSHAKE_META, enc.encode(JSON.stringify(meta)), 1),
+    );
     expect(receivedMeta).toHaveLength(1);
     expect(receivedMeta[0].streamSeed).toBe(seed);
+    expect(client.getWireStats()).toEqual({
+      serverSplitMs: 3.42,
+      rawBytes: 16384,
+      wireBytes: 6820,
+      compressionRatio: 2.402,
+      compressed: true,
+    });
+    expect(receivedStats).toHaveLength(1);
 
     // 2. TILE_LUT
     const lutBytes = new Uint8Array([0, 0, 0, 255, 1, 0, 0, 255, 0, 1, 0, 255, 1, 1, 0, 255]);
-    mockWs.emit('message', {
-      data: encodeFrame(FrameOpcode.TILE_LUT, lutBytes, 2).buffer,
-    });
-    await Promise.resolve();
+    await client.handleBinaryFrame(encodeFrame(FrameOpcode.TILE_LUT, lutBytes, 2));
     expect(receivedLut[0]).toEqual(lutBytes);
 
-    // 3. SHARE_CHUNK (masked with streamSeed ^ (shareIndex + 1))
-    const rawShare0 = new Uint8Array(4 * 4 * 4).map((_, i) => (i * 7 + 13) & 0xff);
-    const masked0 = applyStreamMask(rawShare0, (seed ^ 1) >>> 0);
-    const chunkPayload0 = new Uint8Array(4 + masked0.byteLength);
+    // 3. Compressed SHARE_CHUNK (deflateRawSync -> applyStreamMask -> FRAME_FLAG_COMPRESSED)
+    const rawShare0 = new Uint8Array(64 * 32 * 4);
+    for (let i = 0; i < rawShare0.length; i += 4) {
+      rawShare0[i] = ((i >> 2) & 0x3f) * 4;
+      rawShare0[i + 1] = ((i >> 4) & 0x1f) * 8;
+      rawShare0[i + 2] = 180;
+      rawShare0[i + 3] = 255;
+    }
+    const deflated0 = new Uint8Array(deflateRawSync(rawShare0, { level: 1 }));
+    expect(deflated0.byteLength).toBeLessThan(rawShare0.byteLength);
+
+    const maskedDeflated0 = applyStreamMask(deflated0, (seed ^ 1) >>> 0);
+    const chunkPayload0 = new Uint8Array(4 + maskedDeflated0.byteLength);
     chunkPayload0[0] = 0; // shareIndex
     chunkPayload0[1] = 2; // shareCount
-    chunkPayload0.set(masked0, 4);
-    mockWs.emit('message', {
-      data: encodeFrame(FrameOpcode.SHARE_CHUNK, chunkPayload0, 3).buffer,
-    });
-    await Promise.resolve();
+    chunkPayload0.set(maskedDeflated0, 4);
+
+    await client.handleBinaryFrame(
+      encodeFrame(FrameOpcode.SHARE_CHUNK, chunkPayload0, 3, FRAME_FLAG_COMPRESSED),
+    );
     expect(receivedShares.get(0)).toEqual(rawShare0);
 
-    // 4. WATERMARK_PLANE (masked with streamSeed ^ 0x574d)
-    const rawWm = new Uint8Array(4 * 4 * 4).map((_, i) => (i % 4 === 3 ? 255 : (i * 3) & 0xff));
-    const maskedWm = applyStreamMask(rawWm, (seed ^ 0x574d) >>> 0);
-    mockWs.emit('message', {
-      data: encodeFrame(FrameOpcode.WATERMARK_PLANE, maskedWm, 4).buffer,
-    });
-    await Promise.resolve();
-    expect(receivedWatermarks[0]).toEqual(rawWm);
+    // 4. Uncompressed SHARE_CHUNK still works seamlessly
+    const rawShare1 = new Uint8Array(4 * 4 * 4).map((_, i) => (i * 5 + 7) & 0xff);
+    const masked1 = applyStreamMask(rawShare1, (seed ^ 2) >>> 0);
+    const chunkPayload1 = new Uint8Array(4 + masked1.byteLength);
+    chunkPayload1[0] = 1;
+    chunkPayload1[1] = 2;
+    chunkPayload1.set(masked1, 4);
+    await client.handleBinaryFrame(encodeFrame(FrameOpcode.SHARE_CHUNK, chunkPayload1, 4));
+    expect(receivedShares.get(1)).toEqual(rawShare1);
 
     // 5. Send CLIENT_TELEMETRY over active WS
     await client.sendTelemetry({
@@ -183,37 +224,39 @@ describe('PhantomStreamClient', () => {
     });
 
     // 6. ROTATE_EPOCH + REVOKE
-    mockWs.emit('message', {
-      data: encodeFrame(
+    await client.handleBinaryFrame(
+      encodeFrame(
         FrameOpcode.ROTATE_EPOCH,
         enc.encode(JSON.stringify({ epoch: 2, streamSeed: 0x11223344 })),
         5,
-      ).buffer,
-    });
-    await Promise.resolve();
+      ),
+    );
     expect(receivedEpochs).toEqual([2]);
 
-    mockWs.emit('message', {
-      data: encodeFrame(
+    await client.handleBinaryFrame(
+      encodeFrame(
         FrameOpcode.REVOKE,
         enc.encode(JSON.stringify({ reason: 'Tamper limit exceeded' })),
         6,
-      ).buffer,
-    });
-    await Promise.resolve();
+      ),
+    );
     expect(receivedRevokes).toEqual(['Tamper limit exceeded']);
     expect(client.isRevoked()).toBe(true);
   });
 
-  it('automatically falls back to HTTP chunk endpoints when WebSocket fails to connect', async () => {
+  it('falls back to HTTP chunks with X-Compressed: deflate-raw, skips /watermark, and computes wireStats', async () => {
     const seed = 0x55aa1234;
     const rawLut = new Uint8Array([1, 0, 0, 255, 0, 0, 0, 255, 1, 1, 0, 255, 0, 1, 0, 255]);
-    const rawShare0 = new Uint8Array(4 * 4 * 4).fill(0x2a);
-    const rawShare1 = new Uint8Array(4 * 4 * 4).fill(0x7c);
-    const rawWm = new Uint8Array(4 * 4 * 4).fill(0x11);
+    const rawShare0 = new Uint8Array(32 * 16 * 4).fill(0x2a);
+    const rawShare1 = new Uint8Array(32 * 16 * 4).fill(0x7c);
+
+    const deflated0 = new Uint8Array(deflateRawSync(rawShare0, { level: 1 }));
+    const deflated1 = new Uint8Array(deflateRawSync(rawShare1, { level: 1 }));
+    const requestedUrls: string[] = [];
 
     const mockFetch = vi.fn(async (url: string | URL) => {
       const u = String(url);
+      requestedUrls.push(u);
       if (u.includes('/lut')) {
         return {
           ok: true,
@@ -222,46 +265,46 @@ describe('PhantomStreamClient', () => {
             'X-Tile-Cols': '2',
             'X-Tile-Rows': '2',
             'X-Stream-Seed': String(seed),
+            'X-Server-Split-Ms': '3.55',
           }),
           arrayBuffer: async () => rawLut.buffer.slice(0),
         };
       }
       if (u.includes('/chunk/0')) {
-        const masked = applyStreamMask(rawShare0, (seed ^ 1) >>> 0);
+        const masked = applyStreamMask(deflated0, (seed ^ 1) >>> 0);
         return {
           ok: true,
           status: 200,
           headers: new Headers({
             'X-Share-Index': '0',
             'X-Share-Count': '2',
-            'X-Width': '4',
-            'X-Height': '4',
+            'X-Width': '32',
+            'X-Height': '16',
             'X-Stream-Seed': String(seed),
+            'X-Compressed': 'deflate-raw',
+            'X-Raw-Bytes': String(rawShare0.byteLength),
+            'X-Wire-Bytes': String(masked.byteLength),
+            'X-Server-Split-Ms': '3.55',
           }),
           arrayBuffer: async () => masked.buffer.slice(0),
         };
       }
       if (u.includes('/chunk/1')) {
-        const masked = applyStreamMask(rawShare1, (seed ^ 2) >>> 0);
+        const masked = applyStreamMask(deflated1, (seed ^ 2) >>> 0);
         return {
           ok: true,
           status: 200,
           headers: new Headers({
             'X-Share-Index': '1',
             'X-Share-Count': '2',
-            'X-Width': '4',
-            'X-Height': '4',
+            'X-Width': '32',
+            'X-Height': '16',
             'X-Stream-Seed': String(seed),
+            'X-Compressed': 'deflate-raw',
+            'X-Raw-Bytes': String(rawShare1.byteLength),
+            'X-Wire-Bytes': String(masked.byteLength),
+            'X-Server-Split-Ms': '3.55',
           }),
-          arrayBuffer: async () => masked.buffer.slice(0),
-        };
-      }
-      if (u.includes('/watermark')) {
-        const masked = applyStreamMask(rawWm, (seed ^ 0x574d) >>> 0);
-        return {
-          ok: true,
-          status: 200,
-          headers: new Headers({ 'X-Stream-Seed': String(seed) }),
           arrayBuffer: async () => masked.buffer.slice(0),
         };
       }
@@ -277,7 +320,6 @@ describe('PhantomStreamClient', () => {
 
     const gotShares = new Map<number, Uint8Array>();
     let gotLut: Uint8Array | null = null;
-    let gotWm: Uint8Array | null = null;
     let revokeReason = '';
 
     const client = new PhantomStreamClient({
@@ -295,9 +337,6 @@ describe('PhantomStreamClient', () => {
         onShareChunk: ({ shareIndex, rgba }) => {
           gotShares.set(shareIndex, rgba);
         },
-        onWatermarkPlane: ({ rgba }) => {
-          gotWm = rgba;
-        },
         onRevoke: ({ reason }) => {
           revokeReason = reason;
         },
@@ -309,7 +348,17 @@ describe('PhantomStreamClient', () => {
     expect(gotLut).toEqual(rawLut);
     expect(gotShares.get(0)).toEqual(rawShare0);
     expect(gotShares.get(1)).toEqual(rawShare1);
-    expect(gotWm).toEqual(rawWm);
+
+    // Must NEVER request /watermark in v2 watermark-free pipeline!
+    expect(requestedUrls.some((u) => u.includes('/watermark'))).toBe(false);
+
+    const stats = client.getWireStats();
+    expect(stats).not.toBeNull();
+    expect(stats?.compressed).toBe(true);
+    expect(stats?.serverSplitMs).toBe(3.55);
+    expect(stats?.rawBytes).toBe(rawShare0.byteLength + rawShare1.byteLength);
+    expect(stats?.wireBytes).toBe(deflated0.byteLength + deflated1.byteLength);
+    expect((stats?.compressionRatio ?? 0) > 1).toBe(true);
 
     // Telemetry over HTTP fallback triggers revocation if server returns { revoked: true }
     await client.sendTelemetry({ type: 'readPixels', timestamp: 999 });

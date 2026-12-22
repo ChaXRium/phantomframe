@@ -1,9 +1,11 @@
 import {
+  FRAME_FLAG_COMPRESSED,
   FrameOpcode,
   type ProtectionMode,
   type SessionInitResponse,
   type TamperEvent,
   type TileGrid,
+  type WirePerformanceStats,
   applyStreamMask,
   decodeFrame,
   encodeFrame,
@@ -17,6 +19,12 @@ export interface SessionInitRequest {
   alphaC?: number;
   watermarkText?: string;
   safeMode?: boolean;
+  supportsCompression?: boolean;
+  attentionLock?: boolean;
+  touchHoldReveal?: boolean;
+  apertureEnabled?: boolean;
+  apertureRadius?: number;
+  randomizedPhase?: boolean;
   clientSignals?: {
     webdriver?: boolean;
     renderer?: string;
@@ -38,6 +46,11 @@ export interface HandshakeMeta {
   effectiveAlphaL: number;
   effectiveAlphaC: number;
   epoch: number;
+  serverSplitMs?: number;
+  rawBytes?: number;
+  wireBytes?: number;
+  compressionRatio?: number;
+  compressed?: boolean;
 }
 
 export interface TileLutData {
@@ -63,6 +76,11 @@ export interface WatermarkPlaneData {
 export interface RotateEpochEvent {
   epoch: number;
   streamSeed: number;
+  serverSplitMs?: number;
+  rawBytes?: number;
+  wireBytes?: number;
+  compressionRatio?: number;
+  compressed?: boolean;
 }
 
 export interface RevokeEvent {
@@ -83,6 +101,7 @@ export interface WebSocketLike {
 export interface StreamClientCallbacks {
   onSessionInit?: (session: SessionInitResponse) => void;
   onHandshakeMeta?: (meta: HandshakeMeta) => void;
+  onWireStats?: (stats: WirePerformanceStats) => void;
   onTileLut?: (data: TileLutData) => void;
   onShareChunk?: (chunk: ShareChunkData) => void;
   onWatermarkPlane?: (wm: WatermarkPlaneData) => void;
@@ -97,6 +116,8 @@ export interface PhantomStreamClientOptions {
   fetchImpl?: typeof fetch;
   webSocketFactory?: (url: string) => WebSocketLike;
   wsConnectTimeoutMs?: number;
+  /** Override deflate-raw compression capability advertisement (defaults to `typeof DecompressionStream !== 'undefined'`). */
+  supportsCompression?: boolean;
   callbacks?: StreamClientCallbacks;
 }
 
@@ -104,6 +125,64 @@ const WS_OPEN = 1;
 const WATERMARK_SEED_XOR = 0x574d;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+
+/**
+ * Browser-native & Node 24-native deflate-raw decompressor using standard Web `DecompressionStream`.
+ * Writes and reads concurrently so payloads larger than the stream buffer (~64 KB) never deadlock.
+ */
+export async function decompressDeflateRaw(data: Uint8Array): Promise<Uint8Array> {
+  if (typeof DecompressionStream === 'undefined') {
+    throw new Error('DecompressionStream is not available in this runtime');
+  }
+
+  const ds = new DecompressionStream('deflate-raw');
+  const writer = ds.writable.getWriter();
+  const reader = ds.readable.getReader();
+
+  // Copy into a fresh ArrayBuffer-backed Uint8Array for strict BufferSource compatibility.
+  const input = new Uint8Array(data.byteLength);
+  input.set(data);
+
+  const writeAll = async (): Promise<void> => {
+    try {
+      await writer.write(input);
+      await writer.close();
+    } finally {
+      writer.releaseLock();
+    }
+  };
+
+  const readAll = async (): Promise<Uint8Array> => {
+    const chunks: Uint8Array[] = [];
+    let totalLen = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          chunks.push(value);
+          totalLen += value.byteLength;
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+
+    if (chunks.length === 1) {
+      return chunks[0];
+    }
+    const out = new Uint8Array(totalLen);
+    let offset = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return out;
+  };
+
+  const [, output] = await Promise.all([writeAll(), readAll()]);
+  return output;
+}
 
 function trimTrailingSlash(url: string): string {
   return url.endsWith('/') ? url.slice(0, -1) : url;
@@ -150,6 +229,17 @@ function parseOptionalIntHeader(
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
+function parseOptionalFloatHeader(
+  headers: Headers,
+  name: string,
+  fallback: number,
+): number {
+  const raw = headers.get(name);
+  if (raw === null) return fallback;
+  const parsed = Number.parseFloat(raw);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
 async function normalizeWsBinaryData(data: unknown): Promise<Uint8Array | null> {
   if (data instanceof Uint8Array) {
     return data;
@@ -170,24 +260,58 @@ async function normalizeWsBinaryData(data: unknown): Promise<Uint8Array | null> 
   return null;
 }
 
+function extractWireStats(source: {
+  serverSplitMs?: number;
+  rawBytes?: number;
+  wireBytes?: number;
+  compressionRatio?: number;
+  compressed?: boolean;
+}): WirePerformanceStats | null {
+  if (
+    typeof source.serverSplitMs !== 'number' &&
+    typeof source.rawBytes !== 'number' &&
+    typeof source.wireBytes !== 'number'
+  ) {
+    return null;
+  }
+  const rawBytes = typeof source.rawBytes === 'number' ? source.rawBytes : 0;
+  const wireBytes = typeof source.wireBytes === 'number' ? source.wireBytes : rawBytes;
+  const compressionRatio =
+    typeof source.compressionRatio === 'number' && Number.isFinite(source.compressionRatio)
+      ? source.compressionRatio
+      : wireBytes > 0 && rawBytes > 0
+        ? Number((rawBytes / wireBytes).toFixed(3))
+        : 1;
+  return {
+    serverSplitMs: typeof source.serverSplitMs === 'number' ? source.serverSplitMs : 0,
+    rawBytes,
+    wireBytes,
+    compressionRatio,
+    compressed: Boolean(source.compressed),
+  };
+}
+
 /**
  * Binary WebSocket + automatic HTTP fallback streaming client for PhantomFrame.
  *
- * Implements the shared PhantomFrame wire contract:
- * - `POST /api/session/init` -> `SessionInitResponse`
+ * Implements the v2 PhantomFrame wire contract:
+ * - `POST /api/session/init` with `supportsCompression` capability -> `SessionInitResponse`
  * - Binary WS (`/ws/stream?token=...`) framed via `encodeFrame`/`decodeFrame`
- * - Automatic HTTP fallback (`/api/stream/:assetId/{lut,chunk/:i,watermark}`)
- * - Telemetry over WS `CLIENT_TELEMETRY` (`0x07`) with HTTP `POST /api/telemetry` fallback
+ * - Native `DecompressionStream('deflate-raw')` unpacking when `FRAME_FLAG_COMPRESSED` or `X-Compressed: deflate-raw` is set
+ * - Automatic HTTP fallback (`/api/stream/:assetId/{lut,chunk/:i}` — watermark endpoint skipped)
+ * - Telemetry over WS `CLIENT_TELEMETRY` (`0x07`) with non-blocking HTTP + `navigator.sendBeacon` fallback
  */
 export class PhantomStreamClient {
   private readonly apiBaseUrl: string;
   private readonly fetchImpl: typeof fetch;
   private readonly webSocketFactory: (url: string) => WebSocketLike;
   private readonly wsConnectTimeoutMs: number;
+  private readonly defaultSupportsCompression: boolean;
   private callbacks: StreamClientCallbacks;
 
   private session: SessionInitResponse | null = null;
   private meta: HandshakeMeta | null = null;
+  private wireStats: WirePerformanceStats | null = null;
   private activeAssetId = '';
   private streamSeed = 0;
   private tileGrid: TileGrid = { cols: 1, rows: 1 };
@@ -206,6 +330,10 @@ export class PhantomStreamClient {
       options?.webSocketFactory ??
       ((url: string) => new WebSocket(url) as unknown as WebSocketLike);
     this.wsConnectTimeoutMs = Math.max(250, options?.wsConnectTimeoutMs ?? 5000);
+    this.defaultSupportsCompression =
+      options?.supportsCompression !== undefined
+        ? Boolean(options.supportsCompression)
+        : typeof DecompressionStream !== 'undefined';
     this.callbacks = { ...(options?.callbacks ?? {}) };
   }
 
@@ -221,6 +349,10 @@ export class PhantomStreamClient {
     return this.meta;
   }
 
+  getWireStats(): WirePerformanceStats | null {
+    return this.wireStats ? { ...this.wireStats } : null;
+  }
+
   getTransport(): StreamTransportMode {
     return this.transport;
   }
@@ -234,12 +366,20 @@ export class PhantomStreamClient {
    */
   async initSession(request: SessionInitRequest): Promise<SessionInitResponse> {
     const url = resolveHttpUrl(this.apiBaseUrl, '/api/session/init');
+    const body: SessionInitRequest = {
+      ...request,
+      supportsCompression:
+        request.supportsCompression !== undefined
+          ? request.supportsCompression
+          : this.defaultSupportsCompression,
+    };
+
     const res = await this.fetchImpl(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify(request),
+      body: JSON.stringify(body),
     });
 
     if (!res.ok) {
@@ -376,7 +516,7 @@ export class PhantomStreamClient {
     const bytes = await normalizeWsBinaryData(rawData);
     if (!bytes) return;
     try {
-      this.handleBinaryFrame(bytes);
+      await this.handleBinaryFrame(bytes);
     } catch (err) {
       this.callbacks.onError?.(
         err instanceof Error ? err : new Error(String(err)),
@@ -386,8 +526,10 @@ export class PhantomStreamClient {
 
   /**
    * Decodes and dispatches a single PhantomFrame binary message.
+   * For compressed `SHARE_CHUNK` frames (`FRAME_FLAG_COMPRESSED`), unmasks synchronously
+   * with the current `streamSeed` and then decompresses via `DecompressionStream('deflate-raw')`.
    */
-  handleBinaryFrame(frameBytes: Uint8Array): void {
+  async handleBinaryFrame(frameBytes: Uint8Array): Promise<void> {
     const frame = decodeFrame(frameBytes);
 
     switch (frame.opcode) {
@@ -399,6 +541,13 @@ export class PhantomStreamClient {
         this.tileGrid = { ...meta.tileGrid };
         this.width = meta.width;
         this.height = meta.height;
+
+        const stats = extractWireStats(meta);
+        if (stats) {
+          this.wireStats = stats;
+          this.callbacks.onWireStats?.(stats);
+        }
+
         this.callbacks.onHandshakeMeta?.(meta);
         break;
       }
@@ -425,13 +574,33 @@ export class PhantomStreamClient {
         const shareCount = frame.payload[1];
         const masked = frame.payload.subarray(4);
         const maskSeed = (this.streamSeed ^ (shareIndex + 1)) >>> 0;
-        const rgba = applyStreamMask(masked, maskSeed);
+        const width = this.width;
+        const height = this.height;
+        const isCompressed = (frame.flags & FRAME_FLAG_COMPRESSED) !== 0;
+
+        // Always unmask BEFORE decompressing (server masks after deflate-raw).
+        const unmasked = applyStreamMask(masked, maskSeed);
+        let rgba: Uint8Array;
+        if (isCompressed) {
+          try {
+            rgba = await decompressDeflateRaw(unmasked);
+          } finally {
+            unmasked.fill(0);
+          }
+          if (this.destroyed) {
+            rgba.fill(0);
+            return;
+          }
+        } else {
+          rgba = unmasked;
+        }
+
         this.callbacks.onShareChunk?.({
           shareIndex,
           shareCount,
           rgba,
-          width: this.width,
-          height: this.height,
+          width,
+          height,
         });
         break;
       }
@@ -457,6 +626,11 @@ export class PhantomStreamClient {
             streamSeed: this.streamSeed,
           };
         }
+        const stats = extractWireStats(rot);
+        if (stats) {
+          this.wireStats = stats;
+          this.callbacks.onWireStats?.(stats);
+        }
         this.callbacks.onRotateEpoch?.(rot);
         break;
       }
@@ -477,8 +651,9 @@ export class PhantomStreamClient {
   }
 
   /**
-   * Fetches tile LUT, share chunks, and optional watermark plane over HTTP when
-   * WebSocket transport is unavailable or blocked.
+   * Fetches tile LUT and share chunks over HTTP when WebSocket transport is
+   * unavailable or blocked. v2 skips `/watermark` completely and decompresses
+   * `X-Compressed: deflate-raw` chunks natively via `DecompressionStream`.
    */
   async fetchHttpFallback(sessionOverride?: SessionInitResponse): Promise<void> {
     const session = sessionOverride ?? this.session;
@@ -490,6 +665,9 @@ export class PhantomStreamClient {
     const authHeaders = {
       Authorization: `Bearer ${session.sessionToken}`,
     };
+
+    let serverSplitMs =
+      typeof session.serverSplitMs === 'number' ? session.serverSplitMs : 0;
 
     // 1. Tile LUT
     const lutUrl = resolveHttpUrl(
@@ -518,13 +696,22 @@ export class PhantomStreamClient {
       'X-Stream-Seed',
       this.streamSeed,
     );
+    serverSplitMs = parseOptionalFloatHeader(
+      lutRes.headers,
+      'X-Server-Split-Ms',
+      serverSplitMs,
+    );
     this.tileGrid = { cols, rows };
     this.streamSeed = lutSeed >>> 0;
     const lutBytes = new Uint8Array(await lutRes.arrayBuffer());
     this.callbacks.onTileLut?.({ lut: lutBytes, cols, rows });
 
-    // 2. Share Chunks
+    // 2. Share Chunks (watermark endpoint is intentionally skipped in v2)
     const count = Math.max(1, session.shareCount);
+    let totalRawBytes = 0;
+    let totalWireBytes = 0;
+    let anyCompressed = false;
+
     for (let i = 0; i < count; i++) {
       const chunkUrl = resolveHttpUrl(
         this.apiBaseUrl,
@@ -564,16 +751,43 @@ export class PhantomStreamClient {
         'X-Stream-Seed',
         this.streamSeed,
       );
+      const rawBytesHdr = parseOptionalIntHeader(chunkRes.headers, 'X-Raw-Bytes', 0);
+      const wireBytesHdr = parseOptionalIntHeader(chunkRes.headers, 'X-Wire-Bytes', 0);
+      serverSplitMs = parseOptionalFloatHeader(
+        chunkRes.headers,
+        'X-Server-Split-Ms',
+        serverSplitMs,
+      );
+      const isCompressed =
+        chunkRes.headers.get('X-Compressed')?.toLowerCase() === 'deflate-raw';
+
       this.width = width;
       this.height = height;
       this.streamSeed = chunkSeed >>> 0;
 
       const masked = new Uint8Array(await chunkRes.arrayBuffer());
-      const rgba = applyStreamMask(
+      const wireLen = wireBytesHdr > 0 ? wireBytesHdr : masked.byteLength;
+      const unmasked = applyStreamMask(
         masked,
         (this.streamSeed ^ (shareIndex + 1)) >>> 0,
       );
       masked.fill(0);
+
+      let rgba: Uint8Array;
+      if (isCompressed) {
+        anyCompressed = true;
+        try {
+          rgba = await decompressDeflateRaw(unmasked);
+        } finally {
+          unmasked.fill(0);
+        }
+      } else {
+        rgba = unmasked;
+      }
+
+      totalWireBytes += wireLen;
+      totalRawBytes += rawBytesHdr > 0 ? rawBytesHdr : rgba.byteLength;
+
       this.callbacks.onShareChunk?.({
         shareIndex,
         shareCount,
@@ -583,51 +797,32 @@ export class PhantomStreamClient {
       });
     }
 
-    // 3. Optional Watermark Plane
-    const wmUrl = resolveHttpUrl(
-      this.apiBaseUrl,
-      `/api/stream/${encodeURIComponent(assetId)}/watermark?token=${tokenParam}`,
-    );
-    try {
-      const wmRes = await this.fetchImpl(wmUrl, {
-        method: 'GET',
-        headers: authHeaders,
-      });
-      if (wmRes.ok && wmRes.status !== 204) {
-        const wmSeed = parseOptionalIntHeader(
-          wmRes.headers,
-          'X-Stream-Seed',
-          this.streamSeed,
-        );
-        const maskedWm = new Uint8Array(await wmRes.arrayBuffer());
-        if (maskedWm.byteLength > 0) {
-          const rgba = applyStreamMask(
-            maskedWm,
-            (wmSeed ^ WATERMARK_SEED_XOR) >>> 0,
-          );
-          maskedWm.fill(0);
-          this.callbacks.onWatermarkPlane?.({
-            rgba,
-            width: this.width,
-            height: this.height,
-          });
-        }
-      }
-    } catch {
-      // Watermark plane is optional in HTTP fallback
-    }
+    this.wireStats = {
+      serverSplitMs,
+      rawBytes: totalRawBytes,
+      wireBytes: totalWireBytes,
+      compressionRatio:
+        totalWireBytes > 0 && totalRawBytes > 0
+          ? Number((totalRawBytes / totalWireBytes).toFixed(3))
+          : 1,
+      compressed: anyCompressed,
+    };
+    this.callbacks.onWireStats?.(this.wireStats);
   }
 
   /**
-   * Reports a tamper/security telemetry event over the active binary WebSocket
-   * (`FrameOpcode.CLIENT_TELEMETRY`), falling back to `POST /api/telemetry`.
+   * Reports a tamper/security telemetry event asynchronously over the active binary WebSocket
+   * (`FrameOpcode.CLIENT_TELEMETRY`), falling back to `POST /api/telemetry` (`keepalive: true`)
+   * and `navigator.sendBeacon`.
    */
   async sendTelemetry(event: TamperEvent): Promise<void> {
     if (this.destroyed) return;
 
+    const jsonBody = JSON.stringify(event);
+
     if (this.ws && this.ws.readyState === WS_OPEN) {
       try {
-        const payload = textEncoder.encode(JSON.stringify(event));
+        const payload = textEncoder.encode(jsonBody);
         const frame = encodeFrame(
           FrameOpcode.CLIENT_TELEMETRY,
           payload,
@@ -645,11 +840,12 @@ export class PhantomStreamClient {
     try {
       const res = await this.fetchImpl(url, {
         method: 'POST',
+        keepalive: true,
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${this.session.sessionToken}`,
         },
-        body: JSON.stringify(event),
+        body: jsonBody,
       });
       if (res.ok) {
         const body = (await res.json().catch(() => null)) as
@@ -665,7 +861,19 @@ export class PhantomStreamClient {
         }
       }
     } catch {
-      // Swallow transient telemetry transport failures
+      // Fallback to navigator.sendBeacon for page-unload / blocked-fetch telemetry delivery
+      try {
+        const nav =
+          typeof globalThis !== 'undefined' && 'navigator' in globalThis
+            ? (globalThis.navigator as { sendBeacon?: (u: string, d?: BodyInit | null) => boolean })
+            : undefined;
+        if (nav && typeof nav.sendBeacon === 'function' && typeof Blob !== 'undefined') {
+          const beaconUrl = `${url}?token=${encodeURIComponent(this.session.sessionToken)}`;
+          nav.sendBeacon(beaconUrl, new Blob([jsonBody], { type: 'application/json' }));
+        }
+      } catch {
+        // Swallow transient telemetry transport failures
+      }
     }
   }
 
@@ -679,6 +887,7 @@ export class PhantomStreamClient {
     this.disconnect();
     this.session = null;
     this.meta = null;
+    this.wireStats = null;
   }
 
   private resolveFallbackAssetId(session: SessionInitResponse): string {

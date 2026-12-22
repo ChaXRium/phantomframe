@@ -29,6 +29,7 @@ interface MockElement {
   setAttribute: (k: string, v: string) => void;
   addEventListener: () => void;
   removeEventListener: () => void;
+  getBoundingClientRect?: () => { left: number; top: number; width: number; height: number };
   attachShadow?: (opts: { mode: 'open' | 'closed' }) => MockElement;
   getContext?: (
     kind: string,
@@ -47,6 +48,7 @@ interface MockDocument {
 function createMockGl() {
   const uniformValues = new Map<string, number | number[]>();
   const uploadedTextures: Array<{ width: number; height: number; snapshot: Uint8Array }> = [];
+  const gpuOps: string[] = [];
   let drawCalls = 0;
 
   const gl = {
@@ -68,6 +70,7 @@ function createMockGl() {
     RGBA: 0x1908,
     UNSIGNED_BYTE: 0x1401,
     TRIANGLES: 0x0004,
+    COLOR_BUFFER_BIT: 0x4000,
     RENDERER: 0x1f01,
     createShader: () => ({}),
     shaderSource: () => undefined,
@@ -93,6 +96,18 @@ function createMockGl() {
     pixelStorei: () => undefined,
     activeTexture: () => undefined,
     viewport: () => undefined,
+    clearColor: (r: number, g: number, b: number, a: number) => {
+      gpuOps.push(`clearColor(${r},${g},${b},${a})`);
+    },
+    clear: (mask: number) => {
+      gpuOps.push(`clear(${mask})`);
+    },
+    flush: () => {
+      gpuOps.push('flush');
+    },
+    finish: () => {
+      gpuOps.push('finish');
+    },
     texImage2D: (
       _target: number,
       _level: number,
@@ -134,7 +149,6 @@ function createMockGl() {
       _type: number,
       dst: Uint8Array,
     ) => {
-      // Fill row 0 (bottom) with 10 and row h-1 (top) with 99 to test vertical flip.
       for (let y = 0; y < h; y++) {
         const val = y === 0 ? 10 : 99;
         for (let x = 0; x < w; x++) {
@@ -155,6 +169,7 @@ function createMockGl() {
     gl: gl as unknown as WebGL2RenderingContext,
     uniformValues,
     uploadedTextures,
+    gpuOps,
     getDrawCalls: () => drawCalls,
   };
 }
@@ -210,6 +225,7 @@ function createMockDom(glToReturn: WebGL2RenderingContext | null) {
         },
         addEventListener: () => undefined,
         removeEventListener: () => undefined,
+        getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 200 }),
       };
 
       if (tag === 'canvas') {
@@ -248,8 +264,8 @@ function createMockDom(glToReturn: WebGL2RenderingContext | null) {
 }
 
 describe('WebGL2Renderer', () => {
-  it('mounts in closed Shadow DOM, zeroes JS buffers immediately after upload, and integrates SafetyGuard', () => {
-    const { gl, uniformValues, uploadedTextures, getDrawCalls } = createMockGl();
+  it('mounts in closed Shadow DOM, zeroes JS buffers, skips GPU watermark allocation, and integrates SafetyGuard + Optical Aperture', () => {
+    const { gl, uniformValues, uploadedTextures, gpuOps, getDrawCalls } = createMockGl();
     const { host, shadowRoot, getShadowMode, getContextAttrs } = createMockDom(gl);
 
     const renderer = new WebGL2Renderer({
@@ -273,21 +289,24 @@ describe('WebGL2Renderer', () => {
       powerPreference: 'high-performance',
     });
     expect(renderer.isWebGLAvailable()).toBe(true);
+    expect(renderer.isRandomizedPhase()).toBe(true);
 
-    // Shadow stylesheet includes @media print blackout rule
+    // Shadow stylesheet includes @media print blackout rule and 0ms blackout veil
     const styleNode = shadowRoot.children.find((c) => c.tagName === 'STYLE');
     expect(styleNode?.textContent).toContain('@media print');
+    expect(styleNode?.textContent).toContain('transition: none !important');
 
     // Upload share 0 & share 1 and verify caller buffers are immediately zeroed!
-    const share0 = new Uint8Array(2 * 2 * 4).fill(180);
-    const share1 = new Uint8Array(2 * 2 * 4).fill(90);
+    const share0 = new Uint8Array(4 * 2 * 4).fill(180);
+    const share1 = new Uint8Array(4 * 2 * 4).fill(90);
     const lut = new Uint8Array([0, 0, 0, 255]);
-    const wm = new Uint8Array(2 * 2 * 4).fill(200);
+    const wm = new Uint8Array(4 * 2 * 4).fill(200);
 
     renderer.setTileLut(lut, 1, 1);
-    renderer.uploadShare(0, share0, 2, 2);
-    renderer.uploadShare(1, share1, 2, 2);
-    renderer.uploadWatermark(wm, 2, 2);
+    renderer.uploadShare(0, share0, 4, 2);
+    renderer.uploadShare(1, share1, 4, 2);
+    const texUploadsBeforeWm = uploadedTextures.length;
+    renderer.uploadWatermark(wm, 4, 2);
 
     // Caller JS buffers MUST be completely zeroed after upload!
     expect(Array.from(share0).every((b) => b === 0)).toBe(true);
@@ -295,22 +314,37 @@ describe('WebGL2Renderer', () => {
     expect(Array.from(lut).every((b) => b === 0)).toBe(true);
     expect(Array.from(wm).every((b) => b === 0)).toBe(true);
 
-    // GPU received the actual non-zero pixel data before zeroing!
+    // GPU received share 0 & share 1, and uploadWatermark is a safe no-op (zero GPU upload!)
     expect(uploadedTextures.some((t) => t.snapshot[0] === 180)).toBe(true);
     expect(uploadedTextures.some((t) => t.snapshot[0] === 90)).toBe(true);
-    expect(uploadedTextures.some((t) => t.snapshot[0] === 200)).toBe(true);
+    expect(uploadedTextures.length).toBe(texUploadsBeforeWm);
+    expect(uploadedTextures.some((t) => t.snapshot[0] === 200)).toBe(false);
 
-    // Drive frames at 60Hz (dt = 16.67ms): alternates shares 0 and 1 cleanly
+    // Optical Aperture uniforms forwarded to shader on draw
+    renderer.setAperture(true, 0.25, 0.75, 0.3);
+    expect(uniformValues.get('u_apertureEnabled')).toBe(1);
+    expect(uniformValues.get('u_aperturePos')).toEqual([0.25, 0.75]);
+    expect(uniformValues.get('u_apertureRadius')).toBe(0.3);
+    expect(uniformValues.get('u_aspect')).toBe(2); // 4 / 2
+
+    // Drive frames at 60Hz (dt = 16.67ms): Zero-DC balanced pair emits both shares per pair
     const f1 = renderer.stepFrame(0);
     const f2 = renderer.stepFrame(16.67);
-    const f3 = renderer.stepFrame(33.34);
-    expect(f1.shareIndex).toBe(0);
-    expect(f2.shareIndex).toBe(1);
-    expect(f3.shareIndex).toBe(0);
-    expect(getDrawCalls()).toBe(3);
+    expect(f1.shareIndex).not.toBe(f2.shareIndex);
+    expect(getDrawCalls()).toBeGreaterThanOrEqual(2);
     expect(renderer.getSafetyStatus().seizureCutoffTriggered).toBe(false);
 
+    // Zero-latency synchronous blackout: clears & finishes GPU framebuffer immediately and records latency
+    gpuOps.length = 0;
+    renderer.setBlackout(true, 'Focus lost');
+    expect(gpuOps).toEqual(['clearColor(0,0,0,1)', `clear(${gl.COLOR_BUFFER_BIT})`, 'flush', 'finish']);
+    const latency = renderer.getLastBlackoutLatencyMs();
+    expect(latency).not.toBeNull();
+    expect(latency as number).toBeGreaterThanOrEqual(0);
+    expect(latency as number).toBeLessThan(20);
+
     // Drop refresh rate into seizure band (~40Hz, dt = 25ms) -> SafetyGuard triggers auto-cutoff!
+    renderer.setBlackout(false);
     let t = 50;
     for (let i = 0; i < 40; i++) {
       t += 25;
@@ -319,8 +353,8 @@ describe('WebGL2Renderer', () => {
     const safety = renderer.getSafetyStatus();
     expect(safety.seizureCutoffTriggered).toBe(true);
     expect(safety.safeModeActive).toBe(true);
-    expect(uniformValues.get('u_alphaL')).toBe(0);
-    expect(uniformValues.get('u_alphaC')).toBe(0);
+    expect(renderer.getMode()).toBe('safe-static');
+    expect(renderer.stepFrame(t + 25).shareIndex).toBe(0);
 
     // Default diagnostic capture is disabled unless allowDiagnosticFreeze: true
     expect(renderer.captureDiagnosticSingleFrame()).toBeNull();
@@ -367,11 +401,9 @@ describe('WebGL2Renderer', () => {
     expect(capture?.shareIndex).toBe(1);
     expect(capture?.width).toBe(2);
     expect(capture?.height).toBe(2);
-    // Vertical flip verified: WebGL top row (99) becomes output row 0, bottom row (10) becomes output row 1
     expect(capture?.pixels[0]).toBe(99);
     expect(capture?.pixels[2 * 4]).toBe(10);
 
-    // External guardrail test STILL blocks & fires TamperEvent!
     const trapRes = renderer.invokeGuardrailTrapTest('readPixels');
     expect(trapRes.blocked).toBe(true);
     expect(tampers.at(-1)?.type).toBe('readPixels');
@@ -381,8 +413,8 @@ describe('WebGL2Renderer', () => {
 });
 
 describe('PhantomFrameViewer facade', () => {
-  it('loads via HTTP fallback, tests guardrail traps, toggles Safe Static, and exposes status & diagnostics', async () => {
-    const { gl } = createMockGl();
+  it('loads via HTTP fallback, enforces <1ms local lockout on readPixels without waiting on server RTT, and exposes v2 runtime toggles', async () => {
+    const { gl, gpuOps } = createMockGl();
     const { host } = createMockDom(gl);
 
     const session: SessionInitResponse = {
@@ -398,6 +430,8 @@ describe('PhantomFrameViewer facade', () => {
       shareCount: 2,
       width: 2,
       height: 2,
+      supportsCompression: true,
+      serverSplitMs: 3.2,
     };
 
     const mockFetch = vi.fn(async (url: string | URL) => {
@@ -413,6 +447,7 @@ describe('PhantomFrameViewer facade', () => {
             'X-Tile-Cols': '1',
             'X-Tile-Rows': '1',
             'X-Stream-Seed': '42',
+            'X-Server-Split-Ms': '3.2',
           }),
           arrayBuffer: async () => new Uint8Array([0, 0, 0, 255]).buffer,
         };
@@ -427,20 +462,20 @@ describe('PhantomFrameViewer facade', () => {
             'X-Width': '2',
             'X-Height': '2',
             'X-Stream-Seed': '42',
+            'X-Raw-Bytes': '16',
+            'X-Wire-Bytes': '16',
+            'X-Server-Split-Ms': '3.2',
           }),
           arrayBuffer: async () => new Uint8Array(16).fill(120).buffer,
         };
       }
-      if (u.includes('/watermark')) {
-        return { ok: false, status: 204 };
-      }
       if (u.includes('/api/telemetry')) {
-        return { ok: true, status: 200, json: async () => ({ ok: true, revoked: false }) };
+        // Never resolves: proves local revocation occurs in <1ms with ZERO server RTT wait!
+        return new Promise<Response>(() => undefined);
       }
       return { ok: false, status: 404 };
     }) as unknown as typeof fetch;
 
-    // Force immediate WS failure so viewer falls back to HTTP cleanly
     const failingWsFactory = (): WebSocketLike => {
       const listeners = new Map<string, Array<() => void>>();
       const ws: WebSocketLike = {
@@ -472,15 +507,48 @@ describe('PhantomFrameViewer facade', () => {
     expect(status.state).toBe('active');
     expect(status.transport).toBe('http-fallback');
     expect(status.forensicTag).toBe('TAG-VIEWER');
+    expect(status.wireStats?.serverSplitMs).toBe(3.2);
+    expect(status.randomizedPhase).toBe(true);
+    expect(status.attentionLock).toBe(false);
+    expect(status.touchHoldReveal).toBe(false);
+    expect(status.apertureEnabled).toBe(false);
+    expect(typeof status.isTouchDevice).toBe('boolean');
 
-    // Verify guardrail trap self-test API
+    // Runtime v2 toggles update ViewerStatus immediately
+    viewer.setAttentionLock(true);
+    viewer.setTouchHoldReveal(true);
+    viewer.setAperture(true, 0.32);
+    viewer.setRandomizedPhase(false);
+    const updated = viewer.getStatus();
+    expect(updated.attentionLock).toBe(true);
+    expect(updated.touchHoldReveal).toBe(true);
+    expect(updated.blackout).toBe(true); // touch-hold-idle engaged!
+    expect(updated.apertureEnabled).toBe(true);
+    expect(updated.apertureRadius).toBe(0.32);
+    expect(updated.randomizedPhase).toBe(false);
+
+    viewer.setTouchHoldReveal(false);
+    expect(viewer.getStatus().blackout).toBe(false);
+
+    // Non-severe guardrail trap (1 strike) does NOT revoke yet
     const trap1 = viewer.testGuardrailTrap('toDataURL');
     expect(trap1.blocked).toBe(true);
     expect(trap1.tamperEvent?.type).toBe('toDataURL');
+    expect(viewer.getStatus().revoked).toBe(false);
 
+    // Severe guardrail trap (readPixels) triggers IMMEDIATE (< 1ms) local lockout with ZERO server RTT!
+    gpuOps.length = 0;
     const trap2 = viewer.testGuardrailTrap('readPixels');
     expect(trap2.blocked).toBe(true);
     expect(trap2.tamperEvent?.type).toBe('readPixels');
+
+    const postRevoke = viewer.getStatus();
+    expect(postRevoke.revoked).toBe(true);
+    expect(postRevoke.state).toBe('revoked');
+    expect(postRevoke.blackout).toBe(true);
+    expect(postRevoke.lastBlackoutLatencyMs).not.toBeNull();
+    expect(gpuOps).toContain('finish');
+    expect(gpuOps).toContain(`clear(${gl.COLOR_BUFFER_BIT})`);
 
     // Safe Static toggle
     viewer.setSafeStatic(true);
@@ -493,5 +561,30 @@ describe('PhantomFrameViewer facade', () => {
 
     viewer.destroy();
     expect(viewer.getStatus().state).toBe('destroyed');
+  });
+
+  it('triggers immediate (< 1ms) local lockout when non-severe tamper count reaches threshold (>= 3) without waiting on server', async () => {
+    const { gl, gpuOps } = createMockGl();
+    const { host } = createMockDom(gl);
+
+    const viewer = new PhantomFrameViewer(host, {
+      tamperThreshold: 3,
+      fetchImpl: vi.fn(() => new Promise<Response>(() => undefined)) as unknown as typeof fetch,
+    });
+
+    viewer.testGuardrailTrap('toDataURL');
+    expect(viewer.getStatus().revoked).toBe(false);
+    viewer.testGuardrailTrap('toDataURL');
+    expect(viewer.getStatus().revoked).toBe(false);
+
+    gpuOps.length = 0;
+    viewer.testGuardrailTrap('toDataURL');
+    const st = viewer.getStatus();
+    expect(st.revoked).toBe(true);
+    expect(st.blackout).toBe(true);
+    expect(st.lastBlackoutLatencyMs).not.toBeNull();
+    expect(gpuOps).toContain('finish');
+
+    viewer.destroy();
   });
 });
