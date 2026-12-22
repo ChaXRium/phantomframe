@@ -12,7 +12,7 @@ import {
 } from '../src/shaders.js';
 
 describe('GLSL ES 3.00 shaders & tile-LUT UV math', () => {
-  it('defines valid GLSL ES 3.00 vertex and fragment shader sources with required uniforms', () => {
+  it('defines watermark-free GLSL ES 3.00 shaders with optical aperture uniforms', () => {
     expect(VERTEX_SHADER_SRC.trimStart().startsWith('#version 300 es')).toBe(true);
     expect(FRAGMENT_SHADER_SRC.trimStart().startsWith('#version 300 es')).toBe(true);
     expect(VERTEX_SHADER_SRC).toContain('gl_VertexID');
@@ -22,12 +22,23 @@ describe('GLSL ES 3.00 shaders & tile-LUT UV math', () => {
       expect(FRAGMENT_SHADER_SRC).toContain(uniformName);
     }
 
-    // Verify critical perceptual & security formulas are present
+    // Zero watermark uniforms or watermark-cancellation code in v2 shader
+    expect(FRAGMENT_SHADER_SRC).not.toContain('u_watermark');
+    expect(FRAGMENT_SHADER_SRC).not.toContain('u_watermarkStrength');
+    expect(FRAGMENT_SHADER_SRC).not.toContain('u_hasWatermark');
+    expect(FRAGMENT_SHADER_SRC).not.toContain('u_blueNoise');
+
+    // Optical Aperture ("Spotlight Lens") uniforms & radial fade math present
+    expect(FRAGMENT_SHADER_SRC).toContain('u_apertureEnabled');
+    expect(FRAGMENT_SHADER_SRC).toContain('u_aperturePos');
+    expect(FRAGMENT_SHADER_SRC).toContain('u_apertureRadius');
+    expect(FRAGMENT_SHADER_SRC).toContain('u_aspect');
+    expect(FRAGMENT_SHADER_SRC).toContain('smoothstep');
+
+    // Core tile-LUT unscrambling & security blackout guards present
     expect(FRAGMENT_SHADER_SRC).toContain('floor(lut.r * 255.0 + 0.5)');
     expect(FRAGMENT_SHADER_SRC).toContain('floor(lut.g * 255.0 + 0.5)');
     expect(FRAGMENT_SHADER_SRC).toContain('fract(uv * grid)');
-    expect(FRAGMENT_SHADER_SRC).toContain('vec3(-0.07782, -0.07782, 1.0)');
-    expect(FRAGMENT_SHADER_SRC).toContain('0.75');
     expect(FRAGMENT_SHADER_SRC).toContain('u_blackout > 0.5');
     expect(FRAGMENT_SHADER_SRC).toContain('u_bypassUnscramble > 0.5');
   });
@@ -52,16 +63,10 @@ describe('GLSL ES 3.00 shaders & tile-LUT UV math', () => {
       }
     }
 
-    // Scramble tiles: dstTileIdx -> srcTileIdx = perm[dstTileIdx].
-    // Wait: let scrambled place original tile `t` at wire tile `perm[t]`,
-    // so wire tile `dst = perm[t]` holds original tile `t`.
-    // Then to display original tile `t` at screen tile `t`, we look up `perm[t]` in the wire texture!
     const tileCount = cols * rows;
     const perm = generateTilePermutation(tileCount, 0x1234abcd);
     const invPerm = invertTilePermutation(perm);
 
-    // Scramble: wire tile `w` receives original tile `invPerm[w]`,
-    // so original tile `d` lives at wire tile `perm[d]`.
     const scrambled = new Uint8Array(width * height * 4);
     for (let wireIdx = 0; wireIdx < tileCount; wireIdx++) {
       const origIdx = invPerm[wireIdx];
@@ -82,10 +87,8 @@ describe('GLSL ES 3.00 shaders & tile-LUT UV math', () => {
       }
     }
 
-    // Encode LUT mapping screen tile `d` -> wire tile `perm[d]`.
     const lutRgba = encodeTileLutRgba(perm, cols, rows);
 
-    // Sample every pixel center using computeUnscrambledTileUv and verify 100% bit-exact recovery.
     let diffCount = 0;
     for (let y = 0; y < height; y++) {
       for (let x = 0; x < width; x++) {

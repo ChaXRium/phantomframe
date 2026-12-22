@@ -7,12 +7,10 @@ import {
   type TileGrid,
 } from '@phantomframe/shared';
 import {
-  BLUE_NOISE_SIZE,
   type CalibrationSnapshot,
   ExposureBalancedClock,
   RefreshCalibrator,
   SafetyGuard,
-  generateBlueNoiseRgba64,
 } from '@phantomframe/perception';
 import {
   capturePreTrapCanvasRefs,
@@ -55,6 +53,13 @@ export interface RenderFrameInfo {
   bypassUnscramble: boolean;
 }
 
+export interface ApertureState {
+  enabled: boolean;
+  u: number;
+  v: number;
+  radius: number;
+}
+
 export interface WebGL2RendererOptions {
   /**
    * Opt-in flag enabling diagnostic single-frame freeze & raw tile inspection
@@ -67,7 +72,7 @@ export interface WebGL2RendererOptions {
   reducedMotion?: boolean;
   /** Start with Safe Static Mode enabled (default: false). */
   safeMode?: boolean;
-  /** RGB blackout fill in [0, 1]^3 (default: dark charcoal [0.03, 0.04, 0.06]). */
+  /** RGB blackout fill in [0, 1]^3 (default: pure black [0, 0, 0]). */
   blackoutColor?: readonly [number, number, number];
   /** Install non-configurable canvas/WebGL extraction traps (default: true). */
   installGuardrails?: boolean;
@@ -95,9 +100,13 @@ const DEFAULT_SHARE_CONFIG: ShareConfig = {
   watermarkStrength: 0,
   safeMode: false,
   redFlashGuard: true,
+  randomizedPhase: true,
+  apertureEnabled: false,
+  apertureRadius: 0.26,
 };
 
-const DEFAULT_BLACKOUT_COLOR: readonly [number, number, number] = [0.03, 0.04, 0.06];
+const DEFAULT_BLACKOUT_COLOR: readonly [number, number, number] = [0, 0, 0];
+const DEFAULT_APERTURE_RADIUS = 0.26;
 
 const SHADOW_STYLES = `
 :host {
@@ -109,7 +118,8 @@ const SHADOW_STYLES = `
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
-  background: #080a0f;
+  touch-action: none;
+  background: #000000;
 }
 .pf-stage {
   position: relative;
@@ -148,7 +158,7 @@ canvas.pf-canvas {
   display: none;
   align-items: center;
   justify-content: center;
-  background: rgba(8, 10, 15, 0.96);
+  background: #000000;
   color: #cbd5e1;
   font-family: system-ui, -apple-system, sans-serif;
   font-size: 14px;
@@ -156,6 +166,8 @@ canvas.pf-canvas {
   text-align: center;
   padding: 16px;
   pointer-events: none;
+  transition: none !important;
+  animation: none !important;
 }
 .pf-blackout-overlay.active {
   display: flex;
@@ -206,6 +218,17 @@ canvas.pf-canvas {
 }
 `;
 
+function nowHiResMs(): number {
+  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+    return performance.now();
+  }
+  return Date.now();
+}
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
 function createEl(
   doc: Document,
   tag: string,
@@ -225,8 +248,10 @@ function createEl(
  * - Renders inside a closed Shadow DOM (`attachShadow({ mode: 'closed' })`) with CSS
  *   selection/drag/print hardening and a transparent interaction shield overlay.
  * - Acquires WebGL2 with `preserveDrawingBuffer: false` so pixels are cleared after composite.
- * - Immediately zeroes (`.fill(0)`) every caller-supplied share, tile-LUT, and watermark
+ * - Immediately zeroes (`.fill(0)`) every caller-supplied share and tile-LUT
  *   `Uint8Array` right after GPU texture upload so unmasked pixels do not linger in JS heap.
+ * - Watermark-free fast GLSL fragment shader with optional GLSL Optical Aperture spotlight lens.
+ * - Zero-latency (< 1 ms) synchronous GPU framebuffer clear + flush/finish + opaque `#000` veil.
  * - Enforces WCAG 2.3.1 / ISO 9241-391 photosensitivity limits via `RefreshCalibrator`,
  *   `ExposureBalancedClock`, and `SafetyGuard`.
  */
@@ -260,8 +285,6 @@ export class WebGL2Renderer implements RendererBackend {
   private uniforms = new Map<ShaderUniformName, WebGLUniformLocation | null>();
   private shareTextures: Array<WebGLTexture | null> = [null, null, null, null];
   private tileLutTexture: WebGLTexture | null = null;
-  private watermarkTexture: WebGLTexture | null = null;
-  private blueNoiseTexture: WebGLTexture | null = null;
 
   private config: ShareConfig;
   private tileGrid: TileGrid = { cols: 1, rows: 1 };
@@ -269,11 +292,17 @@ export class WebGL2Renderer implements RendererBackend {
   private height = 1;
   private uploadedShareCount = 0;
   private uploadedShareIndices = new Set<number>();
-  private hasWatermark = false;
 
   private webglAvailable = false;
   private blackoutActive = false;
   private blackoutReason: string | undefined;
+  private lastBlackoutLatencyMs: number | null = null;
+
+  private apertureEnabled = false;
+  private apertureU = 0.5;
+  private apertureV = 0.5;
+  private apertureRadius = DEFAULT_APERTURE_RADIUS;
+
   private pausedShareIndex: number | null = null;
   private bypassUnscramble = false;
   private lastShareIndex = 0;
@@ -315,10 +344,21 @@ export class WebGL2Renderer implements RendererBackend {
       ...DEFAULT_SHARE_CONFIG,
       ...(options?.initialConfig ?? {}),
       safeMode: Boolean(options?.safeMode ?? options?.initialConfig?.safeMode),
+      randomizedPhase: options?.initialConfig?.randomizedPhase ?? true,
     };
 
+    this.apertureEnabled = Boolean(this.config.apertureEnabled);
+    this.apertureRadius = clamp(
+      this.config.apertureRadius ?? DEFAULT_APERTURE_RADIUS,
+      0.05,
+      1.0,
+    );
+
     this.calibrator = new RefreshCalibrator();
-    this.clock = new ExposureBalancedClock({ shareCount: this.config.shareCount });
+    this.clock = new ExposureBalancedClock({
+      shareCount: this.config.shareCount,
+      randomizedPhase: this.config.randomizedPhase ?? true,
+    });
     this.safetyGuard = new SafetyGuard({
       reducedMotion: options?.reducedMotion,
       safeMode: this.config.safeMode,
@@ -505,41 +545,13 @@ export class WebGL2Renderer implements RendererBackend {
       gl.CLAMP_TO_EDGE,
     );
 
-    // Empty 1x1 watermark plane.
-    const emptyWm = new Uint8Array([0, 0, 0, 255]);
-    this.watermarkTexture = this.createTexture2D(
-      gl,
-      emptyWm,
-      1,
-      1,
-      gl.LINEAR,
-      gl.CLAMP_TO_EDGE,
-    );
-
-    // Deterministic 64x64 zero-local-mean blue-noise carrier texture.
-    const blueNoise = generateBlueNoiseRgba64();
-    try {
-      this.blueNoiseTexture = this.createTexture2D(
-        gl,
-        blueNoise,
-        BLUE_NOISE_SIZE,
-        BLUE_NOISE_SIZE,
-        gl.NEAREST,
-        gl.REPEAT,
-      );
-    } finally {
-      blueNoise.fill(0);
-    }
-
-    // Bind fixed sampler units once.
+    // Bind fixed sampler units once (zero watermark or blue-noise GPU textures!).
     gl.useProgram(program);
     this.setUniform1i('u_share0', 0);
     this.setUniform1i('u_share1', 1);
     this.setUniform1i('u_share2', 2);
     this.setUniform1i('u_share3', 3);
     this.setUniform1i('u_tileLut', 4);
-    this.setUniform1i('u_watermark', 5);
-    this.setUniform1i('u_blueNoise', 6);
 
     return true;
   }
@@ -682,37 +694,12 @@ export class WebGL2Renderer implements RendererBackend {
   }
 
   /**
-   * Uploads the RGBA8 watermark plane and immediately zeroes (`rgba.fill(0)`)
-   * the caller's JS buffer.
+   * Safe no-op kept for `RendererBackend` compatibility.
+   * v2 is 100% watermark-free: no GPU watermark texture is allocated or drawn,
+   * while any caller-supplied buffer is still immediately zeroed for hygiene.
    */
-  uploadWatermark(rgba: Uint8Array, width: number, height: number): void {
-    try {
-      const w = Math.max(1, Math.round(width));
-      const h = Math.max(1, Math.round(height));
-      if (this.gl && this.watermarkTexture) {
-        const gl = this.gl;
-        gl.bindTexture(gl.TEXTURE_2D, this.watermarkTexture);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.pixelStorei?.(gl.UNPACK_ALIGNMENT, 1);
-        gl.texImage2D(
-          gl.TEXTURE_2D,
-          0,
-          gl.RGBA,
-          w,
-          h,
-          0,
-          gl.RGBA,
-          gl.UNSIGNED_BYTE,
-          rgba,
-        );
-      }
-      this.hasWatermark = true;
-    } finally {
-      rgba.fill(0);
-    }
+  uploadWatermark(rgba: Uint8Array, _width: number, _height: number): void {
+    rgba.fill(0);
   }
 
   setConfig(cfg: Partial<ShareConfig>): void {
@@ -728,16 +715,99 @@ export class WebGL2Renderer implements RendererBackend {
     if (cfg.shareCount !== undefined) {
       this.clock.setShareCount(cfg.shareCount);
     }
+    if (cfg.randomizedPhase !== undefined) {
+      this.clock.setRandomizedPhase(cfg.randomizedPhase);
+    }
+    if (cfg.apertureEnabled !== undefined) {
+      this.apertureEnabled = cfg.apertureEnabled;
+    }
+    if (cfg.apertureRadius !== undefined && Number.isFinite(cfg.apertureRadius)) {
+      this.apertureRadius = clamp(cfg.apertureRadius, 0.05, 1.0);
+    }
     this.emitSafetyIfChanged(this.safetyGuard.getStatus());
   }
 
+  setRandomizedPhase(enabled: boolean): void {
+    this.config = { ...this.config, randomizedPhase: enabled };
+    this.clock.setRandomizedPhase(enabled);
+  }
+
+  isRandomizedPhase(): boolean {
+    return this.clock.isRandomizedPhase();
+  }
+
+  /**
+   * Updates the GLSL Optical Aperture ("Spotlight Lens") state and normalized UV center.
+   */
+  setAperture(
+    enabled: boolean,
+    u?: number,
+    v?: number,
+    radius?: number,
+  ): void {
+    this.apertureEnabled = enabled;
+    if (u !== undefined && Number.isFinite(u)) {
+      this.apertureU = clamp(u, 0, 1);
+    }
+    if (v !== undefined && Number.isFinite(v)) {
+      this.apertureV = clamp(v, 0, 1);
+    }
+    if (radius !== undefined && Number.isFinite(radius)) {
+      this.apertureRadius = clamp(radius, 0.05, 1.0);
+    }
+    if (
+      this.webglAvailable &&
+      this.gl &&
+      this.program &&
+      !this.blackoutActive &&
+      (!this.running || this.pausedShareIndex !== null)
+    ) {
+      this.drawCurrentState(this.lastShareIndex);
+    }
+  }
+
+  getApertureState(): ApertureState {
+    return {
+      enabled: this.apertureEnabled,
+      u: this.apertureU,
+      v: this.apertureV,
+      radius: this.apertureRadius,
+    };
+  }
+
+  /**
+   * Zero-latency (< 1 ms) synchronous blackout toggle.
+   * When `active === true`, synchronously clears and flushes/finishes the WebGL2 framebuffer
+   * to solid black, immediately raises the opaque `#000` Shadow DOM blackout veil (0ms transition),
+   * and records `lastBlackoutLatencyMs`.
+   */
   setBlackout(active: boolean, reason?: string): void {
+    const t0 = nowHiResMs();
     this.blackoutActive = active;
     this.blackoutReason = active ? reason : undefined;
-    this.updateBlackoutOverlay();
-    if (this.webglAvailable && this.gl && this.program) {
-      this.drawCurrentState(this.lastShareIndex, this.lastPhase, [0, 0], this.safetyGuard.clampConfig(this.config));
+
+    if (active) {
+      // 1. Synchronously wipe GPU framebuffer to solid black and flush command queue.
+      if (this.webglAvailable && this.gl) {
+        const gl = this.gl;
+        gl.clearColor(0, 0, 0, 1);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.flush?.();
+        gl.finish?.();
+      }
+      // 2. Immediately raise opaque #000 Shadow DOM blackout veil (zero transition delay).
+      this.updateBlackoutOverlay();
+      this.lastBlackoutLatencyMs = Math.max(0, nowHiResMs() - t0);
+    } else {
+      this.updateBlackoutOverlay();
+      if (this.webglAvailable && this.gl && this.program) {
+        this.drawCurrentState(this.lastShareIndex);
+      }
     }
+  }
+
+  getLastBlackoutLatencyMs(): number | null {
+    return this.lastBlackoutLatencyMs;
   }
 
   start(): void {
@@ -799,7 +869,7 @@ export class WebGL2Renderer implements RendererBackend {
     this.lastPhase = phase;
 
     if (this.webglAvailable && this.gl && this.program) {
-      this.drawCurrentState(shareIndex, phase, tick.uvJitter, clamped);
+      this.drawCurrentState(shareIndex);
     }
 
     const info: RenderFrameInfo = {
@@ -815,12 +885,7 @@ export class WebGL2Renderer implements RendererBackend {
     return info;
   }
 
-  private drawCurrentState(
-    shareIndex: number,
-    phase: 1 | -1,
-    uvJitter: readonly [number, number],
-    clamped: ShareConfig,
-  ): void {
+  private drawCurrentState(shareIndex: number): void {
     const gl = this.gl;
     const program = this.program;
     if (!gl || !program) return;
@@ -831,38 +896,16 @@ export class WebGL2Renderer implements RendererBackend {
       gl.bindVertexArray?.(this.vao);
     }
 
-    // Bind texture units 0..6.
+    // Bind texture units 0..4 (4 share textures + 1 tile LUT).
     for (let i = 0; i < 4; i++) {
       gl.activeTexture(gl.TEXTURE0 + i);
       gl.bindTexture(gl.TEXTURE_2D, this.shareTextures[i]);
     }
     gl.activeTexture(gl.TEXTURE0 + 4);
     gl.bindTexture(gl.TEXTURE_2D, this.tileLutTexture);
-    gl.activeTexture(gl.TEXTURE0 + 5);
-    gl.bindTexture(gl.TEXTURE_2D, this.watermarkTexture);
-    gl.activeTexture(gl.TEXTURE0 + 6);
-    gl.bindTexture(gl.TEXTURE_2D, this.blueNoiseTexture);
-
-    const activeShareCount = Math.max(
-      1,
-      Math.min(4, this.uploadedShareCount || clamped.shareCount),
-    );
-    const rampScale = this.safetyGuard.getAlphaLRampScale();
-    const effectiveAlphaL = clamped.alphaL * rampScale;
-    const effectiveAlphaC = clamped.alphaC;
-    const wmStrength = clamped.safeMode ? 0 : (clamped.watermarkStrength ?? 0);
 
     this.setUniform1i('u_shareIndex', shareIndex);
-    this.setUniform1i('u_shareCount', activeShareCount);
-    this.setUniform1f('u_phase', phase);
-    this.setUniform1f('u_alphaL', effectiveAlphaL);
-    this.setUniform1f('u_alphaC', effectiveAlphaC);
-    this.setUniform1f('u_watermarkStrength', wmStrength);
-    this.setUniform1f('u_redFlashGuard', clamped.redFlashGuard ? 1.0 : 0.0);
-    this.setUniform1f('u_hasWatermark', this.hasWatermark ? 1.0 : 0.0);
     this.setUniform2f('u_tileGrid', this.tileGrid.cols, this.tileGrid.rows);
-    this.setUniform2f('u_uvJitter', uvJitter[0], uvJitter[1]);
-    this.setUniform2f('u_resolution', this.width, this.height);
     this.setUniform1f('u_blackout', this.blackoutActive ? 1.0 : 0.0);
     this.setUniform3f(
       'u_blackoutColor',
@@ -874,6 +917,10 @@ export class WebGL2Renderer implements RendererBackend {
       'u_bypassUnscramble',
       this.allowDiagnosticFreeze && this.bypassUnscramble ? 1.0 : 0.0,
     );
+    this.setUniform1f('u_apertureEnabled', this.apertureEnabled ? 1.0 : 0.0);
+    this.setUniform2f('u_aperturePos', this.apertureU, this.apertureV);
+    this.setUniform1f('u_apertureRadius', this.apertureRadius);
+    this.setUniform1f('u_aspect', this.width / Math.max(1, this.height));
 
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
@@ -895,12 +942,7 @@ export class WebGL2Renderer implements RendererBackend {
           ? this.lastShareIndex
           : Math.max(0, Math.min(activeShareCount - 1, index));
       this.lastShareIndex = target;
-      this.drawCurrentState(
-        target,
-        target % 2 === 0 ? 1 : -1,
-        this.clock.getUvJitter(),
-        this.safetyGuard.clampConfig(this.config),
-      );
+      this.drawCurrentState(target);
     }
   }
 
@@ -912,12 +954,7 @@ export class WebGL2Renderer implements RendererBackend {
     if (!this.allowDiagnosticFreeze) return;
     this.bypassUnscramble = bypass;
     if (this.webglAvailable && this.gl && this.program) {
-      this.drawCurrentState(
-        this.lastShareIndex,
-        this.lastPhase,
-        this.clock.getUvJitter(),
-        this.safetyGuard.clampConfig(this.config),
-      );
+      this.drawCurrentState(this.lastShareIndex);
     }
   }
 
@@ -938,12 +975,7 @@ export class WebGL2Renderer implements RendererBackend {
 
     const gl = this.gl;
     // Draw freshly right before readback because preserveDrawingBuffer is false.
-    this.drawCurrentState(
-      this.lastShareIndex,
-      this.lastPhase,
-      this.clock.getUvJitter(),
-      this.safetyGuard.clampConfig(this.config),
-    );
+    this.drawCurrentState(this.lastShareIndex);
 
     const w = this.width;
     const h = this.height;
@@ -1112,14 +1144,6 @@ export class WebGL2Renderer implements RendererBackend {
         gl.deleteTexture(this.tileLutTexture);
         this.tileLutTexture = null;
       }
-      if (this.watermarkTexture) {
-        gl.deleteTexture(this.watermarkTexture);
-        this.watermarkTexture = null;
-      }
-      if (this.blueNoiseTexture) {
-        gl.deleteTexture(this.blueNoiseTexture);
-        this.blueNoiseTexture = null;
-      }
       if (this.vao) {
         gl.deleteVertexArray?.(this.vao);
         this.vao = null;
@@ -1185,9 +1209,15 @@ export class WebGL2Renderer implements RendererBackend {
       this.blackoutOverlayEl.textContent = this.blackoutReason
         ? `Protected Content Blacked Out — ${this.blackoutReason}`
         : 'Protected Content Blacked Out';
+      if (this.blackoutOverlayEl.style) {
+        this.blackoutOverlayEl.style.display = 'flex';
+      }
       this.blackoutOverlayEl.classList?.add('active');
     } else {
       this.blackoutOverlayEl.textContent = '';
+      if (this.blackoutOverlayEl.style) {
+        this.blackoutOverlayEl.style.display = '';
+      }
       this.blackoutOverlayEl.classList?.remove('active');
     }
   }

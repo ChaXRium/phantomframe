@@ -8,6 +8,7 @@ import {
   type ShareConfig,
   type TamperEvent,
   type TileGrid,
+  type WirePerformanceStats,
 } from '@phantomframe/shared';
 import {
   ClearKeyAdapter,
@@ -15,6 +16,10 @@ import {
   type MseEmeError,
   probeDrmCapabilities,
 } from '@phantomframe/drm';
+import {
+  MobileApertureGuard,
+  detectTouchDevice,
+} from './mobile-guard.js';
 import {
   BlackoutShield,
   type ClientSignals,
@@ -58,6 +63,14 @@ export interface ViewerStatus {
   tamperEvents: TamperEvent[];
   clientSignals: ClientSignals;
   webglAvailable: boolean;
+  wireStats: WirePerformanceStats | null;
+  lastBlackoutLatencyMs: number | null;
+  attentionLock: boolean;
+  touchHoldReveal: boolean;
+  apertureEnabled: boolean;
+  apertureRadius: number;
+  randomizedPhase: boolean;
+  isTouchDevice: boolean;
   lastError?: string;
 }
 
@@ -87,6 +100,20 @@ export interface PhantomFrameViewerOptions {
   safeMode?: boolean;
   reducedMotion?: boolean;
   printScreenCooldownMs?: number;
+  /** Enable Attention-Lock pointer-leave blackout (default: false). */
+  attentionLock?: boolean;
+  /** Enable mobile Touch-Hold Reveal blackout gating (default: false). */
+  touchHoldReveal?: boolean;
+  /** Enable GLSL Optical Aperture ("Spotlight Lens") mode (default: false). */
+  apertureEnabled?: boolean;
+  /** Optical Aperture radius in normalized height units [0.05..1.0] (default: 0.26). */
+  apertureRadius?: number;
+  /** Enable Zero-DC Balanced Pair Shuffle on ExposureBalancedClock (default: true). */
+  randomizedPhase?: boolean;
+  /** Override deflate-raw compression negotiation with server. */
+  supportsCompression?: boolean;
+  /** Local tamper strike count that triggers immediate (< 1 ms) lockout (default: 3). */
+  tamperThreshold?: number;
   /** Optional custom DRM adapter factory (defaults to `ClearKeyAdapter` using session's `drmLicenseUrl`). */
   drmAdapterFactory?: (session: SessionInitResponse) => DrmProviderAdapter;
   fetchImpl?: typeof fetch;
@@ -107,7 +134,16 @@ const DEFAULT_VIEWER_CONFIG: ShareConfig = {
   watermarkStrength: 0,
   safeMode: false,
   redFlashGuard: true,
+  attentionLock: false,
+  touchHoldReveal: false,
+  apertureEnabled: false,
+  apertureRadius: 0.26,
+  randomizedPhase: true,
 };
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
 
 function resolveAbsoluteUrl(baseUrl: string, path: string): string {
   if (/^https?:\/\//i.test(path)) return path;
@@ -118,15 +154,18 @@ function resolveAbsoluteUrl(baseUrl: string, path: string): string {
 
 /**
  * High-level PhantomFrame viewer facade orchestrating:
- * - Ephemeral HMAC session init & binary WebSocket / HTTP fallback streaming (`PhantomStreamClient`)
- * - Hardened WebGL2 closed-Shadow-DOM temporal renderer (`WebGL2Renderer` + `installCanvasGuardrails`)
- * - OS/tab/shortcut blackout shield (`BlackoutShield`)
+ * - Ephemeral HMAC session init & compressed binary WebSocket / HTTP fallback streaming (`PhantomStreamClient`)
+ * - Hardened watermark-free WebGL2 closed-Shadow-DOM temporal renderer (`WebGL2Renderer` + Optical Aperture)
+ * - Zero-latency (< 1 ms) local lockout + OS/tab/recorder/Attention-Lock blackout shield (`BlackoutShield`)
+ * - Mobile Touch-Hold Reveal & live Optical Aperture tracking (`MobileApertureGuard`)
  * - EME/MSE DRM playback (`probeDrmCapabilities`, `MseEmePlayer`, `ClearKeyAdapter`) with graceful fallback
  */
 export class PhantomFrameViewer {
   private readonly host: HTMLElement;
   private readonly apiBaseUrl: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly tamperThreshold: number;
+  private readonly isTouchDevice: boolean;
   private readonly drmAdapterFactory?: (
     session: SessionInitResponse,
   ) => DrmProviderAdapter;
@@ -138,6 +177,7 @@ export class PhantomFrameViewer {
   private readonly renderer: WebGL2Renderer;
   private readonly streamClient: PhantomStreamClient;
   private readonly shield: BlackoutShield;
+  private readonly mobileGuard: MobileApertureGuard;
 
   private drmPlayer: MseEmePlayer | null = null;
   private drmVideoEl: HTMLVideoElement | null = null;
@@ -152,6 +192,10 @@ export class PhantomFrameViewer {
   private forensicTag: string | null = null;
   private epoch = 0;
   private transport: StreamTransportMode | 'drm-mse' = 'disconnected';
+  private shieldBlackout = false;
+  private shieldBlackoutReason: string | undefined;
+  private mobileBlackout = false;
+  private mobileBlackoutReason: string | undefined;
   private blackout = false;
   private blackoutReason: string | undefined;
   private revoked = false;
@@ -164,6 +208,8 @@ export class PhantomFrameViewer {
     this.host = host;
     this.apiBaseUrl = options?.apiBaseUrl ?? '';
     this.fetchImpl = options?.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this.tamperThreshold = Math.max(1, Math.round(options?.tamperThreshold ?? 3));
+    this.isTouchDevice = detectTouchDevice();
     this.drmAdapterFactory = options?.drmAdapterFactory;
     this.onStatusChange = options?.onStatusChange;
     this.onTamper = options?.onTamper;
@@ -173,6 +219,11 @@ export class PhantomFrameViewer {
     this.config = {
       ...DEFAULT_VIEWER_CONFIG,
       safeMode: Boolean(options?.safeMode),
+      attentionLock: Boolean(options?.attentionLock),
+      touchHoldReveal: Boolean(options?.touchHoldReveal),
+      apertureEnabled: Boolean(options?.apertureEnabled),
+      apertureRadius: clamp(options?.apertureRadius ?? 0.26, 0.05, 1.0),
+      randomizedPhase: options?.randomizedPhase ?? true,
     };
 
     this.renderer = new WebGL2Renderer({
@@ -196,6 +247,7 @@ export class PhantomFrameViewer {
       apiBaseUrl: this.apiBaseUrl,
       fetchImpl: this.fetchImpl,
       webSocketFactory: options?.webSocketFactory,
+      supportsCompression: options?.supportsCompression,
       callbacks: {
         onHandshakeMeta: (meta) => {
           this.sessionId = meta.sessionId;
@@ -214,14 +266,14 @@ export class PhantomFrameViewer {
           });
           this.emitStatus();
         },
+        onWireStats: () => {
+          this.emitStatus();
+        },
         onTileLut: ({ lut, cols, rows }) => {
           this.renderer.setTileLut(lut, cols, rows);
         },
         onShareChunk: ({ shareIndex, rgba, width, height }) => {
           this.renderer.uploadShare(shareIndex, rgba, width, height);
-        },
-        onWatermarkPlane: ({ rgba, width, height }) => {
-          this.renderer.uploadWatermark(rgba, width, height);
         },
         onRotateEpoch: ({ epoch }) => {
           this.epoch = epoch;
@@ -246,27 +298,31 @@ export class PhantomFrameViewer {
 
     this.shield = new BlackoutShield({
       printScreenCooldownMs: options?.printScreenCooldownMs,
+      attentionLock: this.config.attentionLock,
       onBlackoutChange: (active, reason) => {
-        this.blackout = active;
-        this.blackoutReason = reason;
-        this.renderer.setBlackout(active, reason);
-        if (this.drmVideoEl) {
-          this.drmVideoEl.style.visibility = active ? 'hidden' : 'visible';
-        }
-        if (!this.revoked && !this.destroyed) {
-          if (active) {
-            this.state = 'blackout';
-          } else if (this.transport === 'drm-mse') {
-            this.state = 'drm-active';
-          } else if (this.assetId) {
-            this.state = 'active';
-          }
-        }
-        this.emitStatus();
+        this.shieldBlackout = active;
+        this.shieldBlackoutReason = reason;
+        this.syncBlackoutState();
       },
       onTamper: (ev) => this.recordTamper(ev),
     });
     this.shield.attach();
+
+    this.mobileGuard = new MobileApertureGuard({
+      host,
+      touchHoldReveal: this.config.touchHoldReveal,
+      apertureEnabled: this.config.apertureEnabled,
+      apertureRadius: this.config.apertureRadius,
+      onBlackoutChange: (active, reason) => {
+        this.mobileBlackout = active;
+        this.mobileBlackoutReason = reason;
+        this.syncBlackoutState();
+      },
+      onApertureMove: (enabled, u, v, radius) => {
+        this.renderer.setAperture(enabled, u, v, radius);
+      },
+    });
+    this.mobileGuard.attach();
   }
 
   /**
@@ -289,6 +345,7 @@ export class PhantomFrameViewer {
       if (config.mode && config.mode !== 'safe-static') {
         this.previousNonSafeMode = config.mode;
       }
+      this.applyClientDefenseConfig(config);
     }
 
     this.assetId = assetId;
@@ -296,6 +353,7 @@ export class PhantomFrameViewer {
     this.revokeReason = undefined;
     this.lastError = undefined;
     this.state = 'loading';
+    this.syncBlackoutState(false);
     this.emitStatus();
 
     if (!this.drmCapabilities) {
@@ -328,6 +386,11 @@ export class PhantomFrameViewer {
         alphaC: this.config.alphaC,
         watermarkText: this.config.watermarkText,
         safeMode: this.config.safeMode,
+        attentionLock: this.config.attentionLock,
+        touchHoldReveal: this.config.touchHoldReveal,
+        apertureEnabled: this.config.apertureEnabled,
+        apertureRadius: this.config.apertureRadius,
+        randomizedPhase: this.config.randomizedPhase,
         clientSignals: {
           webdriver: this.clientSignals.webdriver,
           renderer: this.clientSignals.renderer,
@@ -390,6 +453,7 @@ export class PhantomFrameViewer {
       this.previousNonSafeMode = partial.mode;
     }
 
+    this.applyClientDefenseConfig(partial);
     this.renderer.setConfig(partial);
 
     const needsReload =
@@ -428,6 +492,56 @@ export class PhantomFrameViewer {
     this.emitStatus();
   }
 
+  /**
+   * Runtime toggle for Attention-Lock (instant pointer-leave blackout).
+   */
+  setAttentionLock(enabled: boolean): void {
+    if (this.destroyed) return;
+    this.config = { ...this.config, attentionLock: enabled };
+    this.shield.setAttentionLock(enabled);
+    this.emitStatus();
+  }
+
+  /**
+   * Runtime toggle for Mobile Touch-Hold Reveal blackout gating.
+   */
+  setTouchHoldReveal(enabled: boolean): void {
+    if (this.destroyed) return;
+    this.config = { ...this.config, touchHoldReveal: enabled };
+    this.mobileGuard.setTouchHoldReveal(enabled);
+    this.emitStatus();
+  }
+
+  /**
+   * Runtime toggle for the GLSL Optical Aperture ("Spotlight Lens").
+   */
+  setAperture(enabled: boolean, radius?: number): void {
+    if (this.destroyed) return;
+    const nextRadius =
+      radius !== undefined && Number.isFinite(radius)
+        ? clamp(radius, 0.05, 1.0)
+        : this.mobileGuard.getApertureRadius();
+    this.config = {
+      ...this.config,
+      apertureEnabled: enabled,
+      apertureRadius: nextRadius,
+    };
+    this.mobileGuard.setAperture(enabled, nextRadius);
+    const pos = this.mobileGuard.getAperturePosition();
+    this.renderer.setAperture(enabled, pos.u, pos.v, nextRadius);
+    this.emitStatus();
+  }
+
+  /**
+   * Runtime toggle for Zero-DC Balanced Pair Shuffle on `ExposureBalancedClock`.
+   */
+  setRandomizedPhase(enabled: boolean): void {
+    if (this.destroyed) return;
+    this.config = { ...this.config, randomizedPhase: enabled };
+    this.renderer.setRandomizedPhase(enabled);
+    this.emitStatus();
+  }
+
   getStatus(): ViewerStatus {
     const safety = this.renderer.getSafetyStatus();
     let securityTier: SecurityTier = 'WEBGL_TEMPORAL';
@@ -436,6 +550,8 @@ export class PhantomFrameViewer {
     } else if (this.transport === 'drm-mse' && this.drmCapabilities) {
       securityTier = this.drmCapabilities.tier;
     }
+
+    const aperture = this.renderer.getApertureState();
 
     return {
       state: this.state,
@@ -455,6 +571,14 @@ export class PhantomFrameViewer {
       tamperEvents: [...this.tamperEvents],
       clientSignals: { ...this.clientSignals },
       webglAvailable: this.renderer.isWebGLAvailable(),
+      wireStats: this.streamClient.getWireStats(),
+      lastBlackoutLatencyMs: this.renderer.getLastBlackoutLatencyMs(),
+      attentionLock: this.shield.isAttentionLockEnabled(),
+      touchHoldReveal: this.mobileGuard.isTouchHoldRevealEnabled(),
+      apertureEnabled: aperture.enabled,
+      apertureRadius: aperture.radius,
+      randomizedPhase: this.renderer.isRandomizedPhase(),
+      isTouchDevice: this.isTouchDevice,
       ...(this.lastError ? { lastError: this.lastError } : {}),
     };
   }
@@ -513,6 +637,7 @@ export class PhantomFrameViewer {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.mobileGuard.destroy();
     this.shield.destroy();
     this.teardownDrmPlayer();
     this.streamClient.destroy();
@@ -520,6 +645,65 @@ export class PhantomFrameViewer {
     this.state = 'destroyed';
     this.transport = 'disconnected';
     this.emitStatus();
+  }
+
+  private applyClientDefenseConfig(partial: Partial<ShareConfig>): void {
+    if (partial.attentionLock !== undefined) {
+      this.shield.setAttentionLock(partial.attentionLock);
+    }
+    if (partial.touchHoldReveal !== undefined) {
+      this.mobileGuard.setTouchHoldReveal(partial.touchHoldReveal);
+    }
+    if (partial.apertureEnabled !== undefined || partial.apertureRadius !== undefined) {
+      const enabled = partial.apertureEnabled ?? this.mobileGuard.isApertureEnabled();
+      const radius = partial.apertureRadius ?? this.mobileGuard.getApertureRadius();
+      this.mobileGuard.setAperture(enabled, radius);
+      const pos = this.mobileGuard.getAperturePosition();
+      this.renderer.setAperture(enabled, pos.u, pos.v, radius);
+    }
+    if (partial.randomizedPhase !== undefined) {
+      this.renderer.setRandomizedPhase(partial.randomizedPhase);
+    }
+  }
+
+  private syncBlackoutState(shouldEmit = true): void {
+    let nextActive = false;
+    let nextReason: string | undefined;
+
+    if (this.revoked) {
+      nextActive = true;
+      nextReason = this.revokeReason
+        ? `Session Revoked: ${this.revokeReason}`
+        : 'Session Revoked';
+    } else if (this.shieldBlackout) {
+      nextActive = true;
+      nextReason = this.shieldBlackoutReason;
+    } else if (this.mobileBlackout) {
+      nextActive = true;
+      nextReason = this.mobileBlackoutReason;
+    }
+
+    this.blackout = nextActive;
+    this.blackoutReason = nextReason;
+    this.renderer.setBlackout(nextActive, nextReason);
+
+    if (this.drmVideoEl) {
+      this.drmVideoEl.style.visibility = nextActive ? 'hidden' : 'visible';
+    }
+
+    if (!this.revoked && !this.destroyed) {
+      if (nextActive) {
+        this.state = 'blackout';
+      } else if (this.transport === 'drm-mse') {
+        this.state = 'drm-active';
+      } else if (this.assetId) {
+        this.state = 'active';
+      }
+    }
+
+    if (shouldEmit) {
+      this.emitStatus();
+    }
   }
 
   private async startDrmLoop(
@@ -595,15 +779,30 @@ export class PhantomFrameViewer {
       this.tamperEvents.shift();
     }
     this.onTamper?.(ev);
+
+    // Zero-latency (< 1 ms) local lockout BEFORE any server RTT!
+    const isSevere = ev.type === 'readPixels' || ev.type === 'captureStream';
+    const reachedThreshold = this.tamperEvents.length >= this.tamperThreshold;
+    if (!this.revoked && (isSevere || reachedThreshold)) {
+      const reason = isSevere
+        ? `Immediate local lockout: severe extraction tamper (${ev.type})`
+        : `Immediate local lockout: tamper threshold (${this.tamperThreshold}) exceeded`;
+      this.handleRevocation(reason);
+    }
+
+    // Fire telemetry asynchronously (non-blocking WS / HTTP keepalive + sendBeacon fallback)
     void this.streamClient.sendTelemetry(ev);
     this.emitStatus();
   }
 
   private handleRevocation(reason: string): void {
+    if (this.revoked) return;
     this.revoked = true;
     this.revokeReason = reason;
     this.state = 'revoked';
-    this.renderer.setBlackout(true, `Session Revoked: ${reason}`);
+    this.blackout = true;
+    this.blackoutReason = `Session Revoked: ${reason}`;
+    this.renderer.setBlackout(true, this.blackoutReason);
     this.renderer.stop();
     this.teardownDrmPlayer();
     this.onRevoke?.(reason);

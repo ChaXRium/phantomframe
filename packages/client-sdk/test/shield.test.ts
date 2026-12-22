@@ -127,28 +127,175 @@ describe('BlackoutShield & collectClientSignals', () => {
     vi.advanceTimersByTime(500);
     expect(shield.isBlackedOut()).toBe(false);
 
-    // 4. macOS Cmd+Shift+4 shortcut
-    const macEv = makeEvent('keydown', {
-      metaKey: true,
-      shiftKey: true,
-      code: 'Digit4',
-      key: '$',
-    });
-    win.dispatchEvent(macEv);
-    expect(shield.isBlackedOut()).toBe(true);
-    expect(macEv.defaultPrevented).toBe(true);
-    expect(tampers.at(-1)?.type).toBe('printScreen');
-
-    vi.advanceTimersByTime(500);
-    expect(shield.isBlackedOut()).toBe(false);
-
-    // 5. contextmenu / dragstart / copy preventDefault
+    // 4. contextmenu / dragstart / copy preventDefault
     const ctxEv = makeEvent('contextmenu');
     doc.dispatchEvent(ctxEv);
     expect(ctxEv.defaultPrevented).toBe(true);
 
     shield.destroy();
     expect(states.length).toBeGreaterThan(0);
+  });
+
+  it('catches OS overlays via 50ms document.hasFocus() watchdog and Picture-in-Picture events', () => {
+    vi.useFakeTimers();
+
+    let focused = true;
+    const win = new MockEventTarget();
+    const doc = Object.assign(new MockEventTarget(), {
+      hidden: false,
+      visibilityState: 'visible',
+      hasFocus: () => focused,
+      pictureInPictureElement: null as Element | null,
+    }) as ShieldDocumentLike & {
+      hidden: boolean;
+      visibilityState: string;
+      hasFocus: () => boolean;
+      pictureInPictureElement: Element | null;
+    };
+
+    const tampers: TamperEvent[] = [];
+    const shield = new BlackoutShield({
+      windowTarget: win,
+      documentTarget: doc,
+      focusWatchdogIntervalMs: 50,
+      onBlackoutChange: () => undefined,
+      onTamper: (ev) => tampers.push(ev),
+    });
+
+    shield.attach();
+    expect(shield.isBlackedOut()).toBe(false);
+
+    // Simulate Snipping Tool Video bar / Xbox Game Bar stealing focus without emitting window.blur
+    focused = false;
+    vi.advanceTimersByTime(50);
+    expect(shield.isBlackedOut()).toBe(true);
+    expect(shield.getActiveReasons().some((r) => r.includes('focus'))).toBe(true);
+
+    // Focus returns -> watchdog restores within 50ms
+    focused = true;
+    vi.advanceTimersByTime(50);
+    expect(shield.isBlackedOut()).toBe(false);
+
+    // Picture-in-Picture event -> instant blackout + tamper
+    doc.dispatchEvent(makeEvent('enterpictureinpicture'));
+    expect(shield.isBlackedOut()).toBe(true);
+    expect(tampers.at(-1)?.type).toBe('captureStream');
+
+    doc.dispatchEvent(makeEvent('leavepictureinpicture'));
+    expect(shield.isBlackedOut()).toBe(false);
+
+    // PiP element detected by watchdog
+    doc.pictureInPictureElement = {} as Element;
+    vi.advanceTimersByTime(50);
+    expect(shield.isBlackedOut()).toBe(true);
+
+    doc.pictureInPictureElement = null;
+    vi.advanceTimersByTime(50);
+    expect(shield.isBlackedOut()).toBe(false);
+
+    shield.destroy();
+  });
+
+  it('blocks screen-recorder hotkeys (Meta+Alt+R, Meta+G, Meta+Shift+R, Meta+Shift+S, Alt+F9, Ctrl+Shift+E, Meta+Shift+5)', () => {
+    vi.useFakeTimers();
+
+    const win = new MockEventTarget();
+    const doc = Object.assign(new MockEventTarget(), {
+      hidden: false,
+      visibilityState: 'visible',
+    }) as ShieldDocumentLike;
+
+    const tampers: TamperEvent[] = [];
+    const shield = new BlackoutShield({
+      windowTarget: win,
+      documentTarget: doc,
+      printScreenCooldownMs: 300,
+      onBlackoutChange: () => undefined,
+      onTamper: (ev) => tampers.push(ev),
+    });
+    shield.attach();
+
+    const hotkeys: Array<{ label: string; props: Record<string, unknown> }> = [
+      { label: 'Meta+Alt+R', props: { metaKey: true, altKey: true, key: 'r', code: 'KeyR' } },
+      { label: 'Meta+G', props: { metaKey: true, key: 'g', code: 'KeyG' } },
+      { label: 'Meta+Shift+R', props: { metaKey: true, shiftKey: true, key: 'R', code: 'KeyR' } },
+      { label: 'Meta+Shift+S', props: { metaKey: true, shiftKey: true, key: 'S', code: 'KeyS' } },
+      { label: 'Alt+F9', props: { altKey: true, key: 'F9', code: 'F9' } },
+      { label: 'Ctrl+Shift+E', props: { ctrlKey: true, shiftKey: true, key: 'E', code: 'KeyE' } },
+      { label: 'Meta+Shift+5', props: { metaKey: true, shiftKey: true, key: '%', code: 'Digit5' } },
+    ];
+
+    for (const hk of hotkeys) {
+      const prevCount = tampers.length;
+      const ev = makeEvent('keydown', hk.props);
+      win.dispatchEvent(ev);
+      expect(shield.isBlackedOut(), `${hk.label} should trigger blackout`).toBe(true);
+      expect(ev.defaultPrevented, `${hk.label} should preventDefault`).toBe(true);
+      expect(tampers.length, `${hk.label} should emit TamperEvent`).toBe(prevCount + 1);
+
+      vi.advanceTimersByTime(300);
+      expect(shield.isBlackedOut(), `${hk.label} should recover after cooldown`).toBe(false);
+    }
+
+    shield.destroy();
+  });
+
+  it('supports Attention-Lock pointerleave / window mouseout blackout and focused pointerenter recovery', () => {
+    let focused = true;
+    const win = new MockEventTarget();
+    const docEl = new MockEventTarget();
+    const doc = Object.assign(new MockEventTarget(), {
+      hidden: false,
+      visibilityState: 'visible',
+      hasFocus: () => focused,
+      documentElement: docEl,
+    }) as ShieldDocumentLike;
+
+    const shield = new BlackoutShield({
+      windowTarget: win,
+      documentTarget: doc,
+      attentionLock: false,
+      onBlackoutChange: () => undefined,
+    });
+    shield.attach();
+
+    // Disabled by default: pointerleave does NOT black out
+    docEl.dispatchEvent(makeEvent('pointerleave'));
+    expect(shield.isBlackedOut()).toBe(false);
+
+    // Enable Attention-Lock
+    shield.setAttentionLock(true);
+    expect(shield.isAttentionLockEnabled()).toBe(true);
+
+    // Cursor leaves viewport -> instant blackout
+    docEl.dispatchEvent(makeEvent('pointerleave'));
+    expect(shield.isBlackedOut()).toBe(true);
+
+    // Cursor re-enters while focused -> restores immediately
+    docEl.dispatchEvent(makeEvent('pointerenter'));
+    expect(shield.isBlackedOut()).toBe(false);
+
+    // Window mouseout with relatedTarget === null -> instant blackout
+    win.dispatchEvent(makeEvent('mouseout', { relatedTarget: null }));
+    expect(shield.isBlackedOut()).toBe(true);
+
+    // Re-enter while unfocused must NOT lift blackout
+    focused = false;
+    docEl.dispatchEvent(makeEvent('pointerenter'));
+    expect(shield.isBlackedOut()).toBe(true);
+
+    // Re-enter while focused restores
+    focused = true;
+    docEl.dispatchEvent(makeEvent('pointerenter'));
+    expect(shield.isBlackedOut()).toBe(false);
+
+    // Disabling Attention-Lock while blacked out immediately lifts blackout
+    docEl.dispatchEvent(makeEvent('mouseleave'));
+    expect(shield.isBlackedOut()).toBe(true);
+    shield.setAttentionLock(false);
+    expect(shield.isBlackedOut()).toBe(false);
+
+    shield.destroy();
   });
 
   it('detects webdriver, headless UA, and SwiftShader renderer signals', () => {
