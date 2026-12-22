@@ -1,30 +1,44 @@
 import {
+  LINEAR_TO_SRGB_U8,
+  SRGB_U8_TO_LINEAR,
   ShareConfig,
   ShareSplitResult,
   U_BY,
-  applyPedestal,
   computeTMaxBY,
-  createPrng,
-  isSaturatedRed,
   symmetricGamutClamp,
-  toLinear,
-  toSrgb,
 } from '@phantomframe/shared';
 import { BLUE_NOISE_SIZE, generateBlueNoise64 } from './blue-noise.js';
-import { renderWatermarkMask } from './watermark.js';
 
 export interface ShareSplitOptions {
   seed?: number;
+  /**
+   * Optional pre-converted linear RGB buffer (`width * height * 3`, packed RGB floats in [0, 1])
+   * so servers with cached assets skip sRGB -> linear decoding completely.
+   */
+  linearRgb?: Float32Array;
+  /**
+   * @deprecated Visible/temporal text watermark baking is disabled in the watermark-free v2 pipeline.
+   * Retained on the type only for backward source compatibility; ignored during splitting.
+   */
   watermarkMask?: Float32Array;
   decoyRgba?: Uint8Array;
 }
 
 const DEFAULT_SPLIT_SEED = 0x5046_5348; // 'PFSH'
-const DEFAULT_WATERMARK_TEXT = 'PHANTOMFRAME PROTECTED';
+const U_BY_R = U_BY[0]; // -0.07782
+const U_BY_G = U_BY[1]; // -0.07782
+const ABS_U_BY = Math.abs(U_BY_R);
+const INV_ABS_U_BY = 1 / ABS_U_BY;
 
-const SRGB_TO_LINEAR_U8 = new Float32Array(256);
-for (let i = 0; i < 256; i++) {
-  SRGB_TO_LINEAR_U8[i] = toLinear(i / 255);
+let cachedBaseBnLuma: Float32Array | null = null;
+let cachedBaseBnChroma: Float32Array | null = null;
+
+function getBaseBlueNoisePair(): { luma: Float32Array; chroma: Float32Array } {
+  if (!cachedBaseBnLuma) {
+    cachedBaseBnLuma = generateBlueNoise64(DEFAULT_SPLIT_SEED);
+    cachedBaseBnChroma = generateBlueNoise64((DEFAULT_SPLIT_SEED ^ 0x9e3779b9) >>> 0);
+  }
+  return { luma: cachedBaseBnLuma, chroma: cachedBaseBnChroma! };
 }
 
 function clamp01(v: number): number {
@@ -41,16 +55,6 @@ function validateImageInput(rgba: Uint8Array, width: number, height: number): vo
       `rgba byteLength (${rgba.byteLength}) must equal width * height * 4 (${expected})`,
     );
   }
-}
-
-/**
- * Encodes a linear-light value in [0, 1] into 8-bit sRGB with 1-LSB triangular
- * probability density function (TPDF) dithering to prevent shadow/midtone banding.
- */
-function encodeLinearSrgbDithered(lin: number, rand: () => number): number {
-  const srgb = toSrgb(clamp01(lin));
-  const dither = (rand() - rand()) * (0.5 / 255);
-  return Math.max(0, Math.min(255, Math.round(clamp01(srgb + dither) * 255)));
 }
 
 /**
@@ -91,9 +95,12 @@ export function getEffectivePedestal(config: ShareConfig): number {
 }
 
 /**
- * Splits an RGBA8 image into temporal visual-cryptography shares in exact linear light
- * using sRGB EOTF, headroom pedestal compression, exact symmetric scalar gamut clamping,
- * WCAG 2.3.1 saturated-red flash guard, and 1-LSB triangular dithering.
+ * High-speed watermark-free linear-light share splitter using pre-computed sRGB/linear LUTs
+ * (`SRGB_U8_TO_LINEAR` + `LINEAR_TO_SRGB_U8`), headroom pedestal compression, exact symmetric
+ * scalar gamut clamping, and WCAG 2.3.1 saturated-red flash guard.
+ *
+ * Legacy `'watermark-cancel'` requests are handled cleanly as watermark-free optical modulation
+ * (`'spatial-temporal-split'` / `'chromatic-metamer'`) with zero text overlay rendering.
  */
 export function splitImageToShares(
   rgba: Uint8Array,
@@ -107,51 +114,53 @@ export function splitImageToShares(
   const pixelCount = width * height;
   const byteCount = pixelCount * 4;
   const seed = (opts?.seed ?? DEFAULT_SPLIT_SEED) >>> 0;
-  const rand = createPrng(seed);
   const eps = Math.max(0, Math.min(0.49, config.epsilon));
+  const pedestalScale = 1 - 2 * eps;
 
-  const effectiveMode = config.safeMode ? 'safe-static' : config.mode;
-
-  // Resolve optional watermark mask for modes that use or compose with it.
-  let wmMask: Float32Array | null = null;
-  if (opts?.watermarkMask) {
-    if (opts.watermarkMask.length < pixelCount) {
-      throw new RangeError(
-        `watermarkMask length (${opts.watermarkMask.length}) must be >= width * height (${pixelCount})`,
-      );
-    }
-    wmMask = opts.watermarkMask;
-  } else if (config.watermarkText && config.watermarkText.trim().length > 0) {
-    wmMask = renderWatermarkMask(width, height, config.watermarkText);
-  } else if (effectiveMode === 'watermark-cancel') {
-    wmMask = renderWatermarkMask(width, height, DEFAULT_WATERMARK_TEXT);
+  const linearRgb = opts?.linearRgb;
+  if (linearRgb && linearRgb.length < pixelCount * 3) {
+    throw new RangeError(
+      `linearRgb length (${linearRgb.length}) must be >= width * height * 3 (${pixelCount * 3})`,
+    );
   }
 
+  const rawMode = config.safeMode ? 'safe-static' : config.mode;
+  const effectiveMode =
+    rawMode === 'watermark-cancel'
+      ? config.alphaL > 0
+        ? 'spatial-temporal-split'
+        : 'chromatic-metamer'
+      : rawMode;
+
+  const srgbToLin = SRGB_U8_TO_LINEAR;
+  const linToSrgb = LINEAR_TO_SRGB_U8;
+
   // -------------------------------------------------------------------------
-  // Mode: safe-static / drm-loop (1 share, zero temporal modulation)
+  // Mode: safe-static / drm-loop (1 share, zero temporal modulation, watermark-free)
   // -------------------------------------------------------------------------
   if (effectiveMode === 'safe-static' || effectiveMode === 'drm-loop') {
     const share = new Uint8Array(byteCount);
-    const wmStrength = Math.max(0, Math.min(0.15, config.watermarkStrength ?? 0.04));
 
-    for (let i = 0; i < pixelCount; i++) {
-      const off = i * 4;
-      let r = applyPedestal(SRGB_TO_LINEAR_U8[rgba[off]], eps);
-      let g = applyPedestal(SRGB_TO_LINEAR_U8[rgba[off + 1]], eps);
-      let b = applyPedestal(SRGB_TO_LINEAR_U8[rgba[off + 2]], eps);
-
-      if (wmMask && wmMask[i] > 0 && wmStrength > 0) {
-        const w = clamp01(wmMask[i]) * wmStrength;
-        const shift = r + g + b > 1.5 ? -w : w;
-        r = clamp01(r + shift);
-        g = clamp01(g + shift);
-        b = clamp01(b + shift);
+    if (linearRgb) {
+      for (let i = 0, off = 0, linOff = 0; i < pixelCount; i++, off += 4, linOff += 3) {
+        const r = eps + pedestalScale * linearRgb[linOff];
+        const g = eps + pedestalScale * linearRgb[linOff + 1];
+        const b = eps + pedestalScale * linearRgb[linOff + 2];
+        share[off] = r <= 0 ? 0 : r >= 1 ? 255 : linToSrgb[(r * 4095 + 0.5) | 0];
+        share[off + 1] = g <= 0 ? 0 : g >= 1 ? 255 : linToSrgb[(g * 4095 + 0.5) | 0];
+        share[off + 2] = b <= 0 ? 0 : b >= 1 ? 255 : linToSrgb[(b * 4095 + 0.5) | 0];
+        share[off + 3] = rgba[off + 3];
       }
-
-      share[off] = encodeLinearSrgbDithered(r, rand);
-      share[off + 1] = encodeLinearSrgbDithered(g, rand);
-      share[off + 2] = encodeLinearSrgbDithered(b, rand);
-      share[off + 3] = rgba[off + 3];
+    } else {
+      for (let i = 0, off = 0; i < pixelCount; i++, off += 4) {
+        const r = eps + pedestalScale * srgbToLin[rgba[off]];
+        const g = eps + pedestalScale * srgbToLin[rgba[off + 1]];
+        const b = eps + pedestalScale * srgbToLin[rgba[off + 2]];
+        share[off] = r <= 0 ? 0 : r >= 1 ? 255 : linToSrgb[(r * 4095 + 0.5) | 0];
+        share[off + 1] = g <= 0 ? 0 : g >= 1 ? 255 : linToSrgb[(g * 4095 + 0.5) | 0];
+        share[off + 2] = b <= 0 ? 0 : b >= 1 ? 255 : linToSrgb[(b * 4095 + 0.5) | 0];
+        share[off + 3] = rgba[off + 3];
+      }
     }
 
     return {
@@ -190,15 +199,23 @@ export function splitImageToShares(
     const valsB = new Float64Array(n);
     const order = new Int32Array(n);
 
-    for (let y = 0; y < height; y++) {
-      const bnRow = (y & bnMask) * BLUE_NOISE_SIZE;
-      for (let x = 0; x < width; x++) {
-        const idx = y * width + x;
-        const off = idx * 4;
+    // Inline Mulberry32 PRNG state for zero closure-call overhead in the hot loop.
+    let prngState = seed >>> 0;
+    const nextRand = (): number => {
+      prngState = (prngState + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(prngState ^ (prngState >>> 15), 1 | prngState);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) * 2.3283064365386963e-10; // / 4294967296
+    };
 
-        const lpR = a + range * SRGB_TO_LINEAR_U8[rgba[off]];
-        const lpG = a + range * SRGB_TO_LINEAR_U8[rgba[off + 1]];
-        const lpB = a + range * SRGB_TO_LINEAR_U8[rgba[off + 2]];
+    for (let y = 0; y < height; y++) {
+      const bnRow = (y & bnMask) << 6;
+      let off = y * width * 4;
+      let linOff = y * width * 3;
+      for (let x = 0; x < width; x++, off += 4, linOff += 3) {
+        const lpR = a + range * (linearRgb ? linearRgb[linOff] : srgbToLin[rgba[off]]);
+        const lpG = a + range * (linearRgb ? linearRgb[linOff + 1] : srgbToLin[rgba[off + 1]]);
+        const lpB = a + range * (linearRgb ? linearRgb[linOff + 2] : srgbToLin[rgba[off + 2]]);
 
         let sumR = 0;
         let sumG = 0;
@@ -209,13 +226,13 @@ export function splitImageToShares(
           let gK: number;
           let bK: number;
           if (k === 0 && decoy) {
-            rK = a + range * SRGB_TO_LINEAR_U8[decoy[off]];
-            gK = a + range * SRGB_TO_LINEAR_U8[decoy[off + 1]];
-            bK = a + range * SRGB_TO_LINEAR_U8[decoy[off + 2]];
+            rK = a + range * srgbToLin[decoy[off]];
+            gK = a + range * srgbToLin[decoy[off + 1]];
+            bK = a + range * srgbToLin[decoy[off + 2]];
           } else {
-            rK = a + range * rand();
-            gK = a + range * rand();
-            bK = a + range * rand();
+            rK = a + range * nextRand();
+            gK = a + range * nextRand();
+            bK = a + range * nextRand();
           }
           valsR[k] = rK;
           valsG[k] = gK;
@@ -238,7 +255,7 @@ export function splitImageToShares(
         } else {
           for (let k = 0; k < n; k++) order[k] = k;
           for (let k = n - 1; k > 0; k--) {
-            const j = Math.floor(rand() * (k + 1));
+            const j = (nextRand() * (k + 1)) | 0;
             const tmp = order[k];
             order[k] = order[j];
             order[j] = tmp;
@@ -249,9 +266,12 @@ export function splitImageToShares(
         for (let s = 0; s < n; s++) {
           const srcIdx = order[s];
           const shareBuf = shares[s];
-          shareBuf[off] = encodeLinearSrgbDithered(valsR[srcIdx], rand);
-          shareBuf[off + 1] = encodeLinearSrgbDithered(valsG[srcIdx], rand);
-          shareBuf[off + 2] = encodeLinearSrgbDithered(valsB[srcIdx], rand);
+          const vr = valsR[srcIdx];
+          const vg = valsG[srcIdx];
+          const vb = valsB[srcIdx];
+          shareBuf[off] = vr <= 0 ? 0 : vr >= 1 ? 255 : linToSrgb[(vr * 4095 + 0.5) | 0];
+          shareBuf[off + 1] = vg <= 0 ? 0 : vg >= 1 ? 255 : linToSrgb[(vg * 4095 + 0.5) | 0];
+          shareBuf[off + 2] = vb <= 0 ? 0 : vb >= 1 ? 255 : linToSrgb[(vb * 4095 + 0.5) | 0];
           shareBuf[off + 3] = alphaByte;
         }
       }
@@ -269,107 +289,132 @@ export function splitImageToShares(
   }
 
   // -------------------------------------------------------------------------
-  // 2-share linear-light complementary modes:
-  //   - chromatic-metamer
-  //   - spatial-temporal-split
-  //   - watermark-cancel
+  // 2-share watermark-free linear-light complementary modes:
+  //   - chromatic-metamer (pure Rec.709 isoluminant Blue-Yellow)
+  //   - spatial-temporal-split (zero-mean micro-STBN luminance + isoluminant BY)
   // -------------------------------------------------------------------------
   const share0 = new Uint8Array(byteCount);
   const share1 = new Uint8Array(byteCount);
-  const bn64 = generateBlueNoise64(seed);
-  const bn64Chroma = generateBlueNoise64((seed ^ 0x9e3779b9) >>> 0);
+
+  // Derive seed-specific toroidal shifts & polarity from lazily cached 64x64 blue-noise carriers.
+  const { luma: bn64, chroma: bn64Chroma } = getBaseBlueNoisePair();
   const bnMask = BLUE_NOISE_SIZE - 1;
+  const shiftHash = Math.imul(seed ^ 0x85ebca6b, 0xc2b2ae35) >>> 0;
+  const oxL = shiftHash & bnMask;
+  const oyL = (shiftHash >>> 6) & bnMask;
+  const oxC = (shiftHash >>> 12) & bnMask;
+  const oyC = (shiftHash >>> 18) & bnMask;
+  const signL = (shiftHash & (1 << 24)) !== 0 ? -1 : 1;
+  const signC = (shiftHash & (1 << 25)) !== 0 ? -1 : 1;
 
-  const alphaL =
-    effectiveMode === 'chromatic-metamer' ? 0 : clamp01(config.alphaL);
+  const alphaL = effectiveMode === 'chromatic-metamer' ? 0 : clamp01(config.alphaL);
   const alphaC = clamp01(config.alphaC);
-  const wmStrength = clamp01(config.watermarkStrength ?? 1.0);
+  const redFlashGuard = config.redFlashGuard;
 
-  for (let y = 0; y < height; y++) {
-    const bnRow = (y & bnMask) * BLUE_NOISE_SIZE;
-    for (let x = 0; x < width; x++) {
-      const idx = y * width + x;
-      const off = idx * 4;
+  if (effectiveMode === 'chromatic-metamer') {
+    const signedAlphaC = alphaC * signL;
+    for (let y = 0; y < height; y++) {
+      const bnRow = ((y + oyL) & bnMask) << 6;
+      let off = y * width * 4;
+      let linOff = y * width * 3;
+      for (let x = 0; x < width; x++, off += 4, linOff += 3) {
+        const r = eps + pedestalScale * (linearRgb ? linearRgb[linOff] : srgbToLin[rgba[off]]);
+        const g = eps + pedestalScale * (linearRgb ? linearRgb[linOff + 1] : srgbToLin[rgba[off + 1]]);
+        const b = eps + pedestalScale * (linearRgb ? linearRgb[linOff + 2] : srgbToLin[rgba[off + 2]]);
 
-      const r = applyPedestal(SRGB_TO_LINEAR_U8[rgba[off]], eps);
-      const g = applyPedestal(SRGB_TO_LINEAR_U8[rgba[off + 1]], eps);
-      const b = applyPedestal(SRGB_TO_LINEAR_U8[rgba[off + 2]], eps);
+        const hr = r < 1 - r ? r : 1 - r;
+        const hg = g < 1 - g ? g : 1 - g;
+        const hb = b < 1 - b ? b : 1 - b;
+        const hrU = hr * INV_ABS_U_BY;
+        const hgU = hg * INV_ABS_U_BY;
+        const tMax = hrU < hgU ? (hrU < hb ? hrU : hb) : (hgU < hb ? hgU : hb);
 
-      const m = bn64[bnRow + (x & bnMask)];
-      const mc = bn64Chroma[bnRow + (x & bnMask)];
-      const w = wmMask ? clamp01(wmMask[idx]) * wmStrength : 0;
+        const mag = signedAlphaC * bn64[bnRow + ((x + oxL) & bnMask)] * tMax;
+        const dr = mag * U_BY_R;
+        const dg = mag * U_BY_G;
+        const db = mag;
 
-      let dr = 0;
-      let dg = 0;
-      let db = 0;
+        const alphaByte = rgba[off + 3];
 
-      if (effectiveMode === 'chromatic-metamer') {
-        // Pure Rec.709 isoluminant Blue-Yellow modulation (zero ΔY).
-        // Composable with optional watermark mask along the same isoluminant axis.
-        const mEff = w > 0 ? Math.max(-1, Math.min(1, m * (1 - w) + w)) : m;
-        [dr, dg, db] = computeChromaticMetamerDelta(r, g, b, alphaC, mEff);
-      } else if (effectiveMode === 'watermark-cancel') {
-        // Positive/negative micro-hatched temporal watermark directly baked into shares.
-        if (w > 0) {
-          const carrier = m >= 0 ? 1 : -1;
-          const hr = Math.min(r, 1 - r);
-          const hg = Math.min(g, 1 - g);
-          const hb = Math.min(b, 1 - b);
-          const tMax = computeTMaxBY(r, g, b);
-          const redBlocked = config.redFlashGuard && isSaturatedRed(r, g, b);
+        const r0 = r + dr;
+        const g0 = g + dg;
+        const b0 = b + db;
+        share0[off] = r0 <= 0 ? 0 : r0 >= 1 ? 255 : linToSrgb[(r0 * 4095 + 0.5) | 0];
+        share0[off + 1] = g0 <= 0 ? 0 : g0 >= 1 ? 255 : linToSrgb[(g0 * 4095 + 0.5) | 0];
+        share0[off + 2] = b0 <= 0 ? 0 : b0 >= 1 ? 255 : linToSrgb[(b0 * 4095 + 0.5) | 0];
+        share0[off + 3] = alphaByte;
 
-          const rawDr =
-            w * (alphaL * carrier * hr * (redBlocked ? 0 : 1) + alphaC * tMax * U_BY[0]);
-          const rawDg = w * (alphaL * carrier * hg + alphaC * tMax * U_BY[1]);
-          const rawDb = w * (alphaL * carrier * hb + alphaC * tMax * U_BY[2]);
-          [dr, dg, db] = symmetricGamutClamp(r, g, b, rawDr, rawDg, rawDb);
-        }
-      } else {
-        // spatial-temporal-split: Zero-local-mean micro-STBN luminance + isoluminant BY
-        // + optional composable temporal watermark cancellation.
-        const hr = Math.min(r, 1 - r);
-        const hg = Math.min(g, 1 - g);
-        const hb = Math.min(b, 1 - b);
-        const tMax = computeTMaxBY(r, g, b);
-        const redBlocked = config.redFlashGuard && isSaturatedRed(r, g, b);
-
-        const dLr = redBlocked ? 0 : alphaL * hr * m;
-        const dLg = alphaL * hg * m;
-        const dLb = alphaL * hb * m;
-
-        const cMag = alphaC * mc * tMax;
-        const dCr = cMag * U_BY[0];
-        const dCg = cMag * U_BY[1];
-        const dCb = cMag * U_BY[2];
-
-        let rawDr = dLr + dCr;
-        let rawDg = dLg + dCg;
-        let rawDb = dLb + dCb;
-
-        if (w > 0) {
-          const carrier = m >= 0 ? 1 : -1;
-          const dWr =
-            w * (alphaL * carrier * hr * (redBlocked ? 0 : 1) + alphaC * tMax * U_BY[0]);
-          const dWg = w * (alphaL * carrier * hg + alphaC * tMax * U_BY[1]);
-          const dWb = w * (alphaL * carrier * hb + alphaC * tMax * U_BY[2]);
-          rawDr = (1 - w) * rawDr + dWr;
-          rawDg = (1 - w) * rawDg + dWg;
-          rawDb = (1 - w) * rawDb + dWb;
-        }
-
-        [dr, dg, db] = symmetricGamutClamp(r, g, b, rawDr, rawDg, rawDb);
+        const r1 = r - dr;
+        const g1 = g - dg;
+        const b1 = b - db;
+        share1[off] = r1 <= 0 ? 0 : r1 >= 1 ? 255 : linToSrgb[(r1 * 4095 + 0.5) | 0];
+        share1[off + 1] = g1 <= 0 ? 0 : g1 >= 1 ? 255 : linToSrgb[(g1 * 4095 + 0.5) | 0];
+        share1[off + 2] = b1 <= 0 ? 0 : b1 >= 1 ? 255 : linToSrgb[(b1 * 4095 + 0.5) | 0];
+        share1[off + 3] = alphaByte;
       }
+    }
+  } else {
+    const signedAlphaL = alphaL * signL;
+    const signedAlphaC = alphaC * signC;
+    for (let y = 0; y < height; y++) {
+      const bnRowL = ((y + oyL) & bnMask) << 6;
+      const bnRowC = ((y + oyC) & bnMask) << 6;
+      let off = y * width * 4;
+      let linOff = y * width * 3;
+      for (let x = 0; x < width; x++, off += 4, linOff += 3) {
+        const r = eps + pedestalScale * (linearRgb ? linearRgb[linOff] : srgbToLin[rgba[off]]);
+        const g = eps + pedestalScale * (linearRgb ? linearRgb[linOff + 1] : srgbToLin[rgba[off + 1]]);
+        const b = eps + pedestalScale * (linearRgb ? linearRgb[linOff + 2] : srgbToLin[rgba[off + 2]]);
 
-      const alphaByte = rgba[off + 3];
-      share0[off] = encodeLinearSrgbDithered(r + dr, rand);
-      share0[off + 1] = encodeLinearSrgbDithered(g + dg, rand);
-      share0[off + 2] = encodeLinearSrgbDithered(b + db, rand);
-      share0[off + 3] = alphaByte;
+        const hr = r < 1 - r ? r : 1 - r;
+        const hg = g < 1 - g ? g : 1 - g;
+        const hb = b < 1 - b ? b : 1 - b;
+        const hrU = hr * INV_ABS_U_BY;
+        const hgU = hg * INV_ABS_U_BY;
+        const tMax = hrU < hgU ? (hrU < hb ? hrU : hb) : (hgU < hb ? hgU : hb);
 
-      share1[off] = encodeLinearSrgbDithered(r - dr, rand);
-      share1[off + 1] = encodeLinearSrgbDithered(g - dg, rand);
-      share1[off + 2] = encodeLinearSrgbDithered(b - db, rand);
-      share1[off + 3] = alphaByte;
+        const m = bn64[bnRowL + ((x + oxL) & bnMask)];
+        const mc = bn64Chroma[bnRowC + ((x + oxC) & bnMask)];
+
+        const redBlocked = redFlashGuard && r >= 0.75 * (r + g + b + 1e-5);
+        const lFactor = signedAlphaL * m;
+        const cMag = signedAlphaC * mc * tMax;
+
+        const rawDr = (redBlocked ? 0 : lFactor * hr) + cMag * U_BY_R;
+        const rawDg = lFactor * hg + cMag * U_BY_G;
+        const rawDb = lFactor * hb + cMag;
+
+        // Inline exact symmetric scalar gamut clamp (zero allocations)
+        const kr = hr / ((rawDr < 0 ? -rawDr : rawDr) + 1e-6);
+        const kg = hg / ((rawDg < 0 ? -rawDg : rawDg) + 1e-6);
+        const kb = hb / ((rawDb < 0 ? -rawDb : rawDb) + 1e-6);
+        let k = kr < kg ? kr : kg;
+        if (kb < k) k = kb;
+        if (k > 1) k = 1;
+        else if (k < 0) k = 0;
+
+        const dr = k * rawDr;
+        const dg = k * rawDg;
+        const db = k * rawDb;
+
+        const alphaByte = rgba[off + 3];
+
+        const r0 = r + dr;
+        const g0 = g + dg;
+        const b0 = b + db;
+        share0[off] = r0 <= 0 ? 0 : r0 >= 1 ? 255 : linToSrgb[(r0 * 4095 + 0.5) | 0];
+        share0[off + 1] = g0 <= 0 ? 0 : g0 >= 1 ? 255 : linToSrgb[(g0 * 4095 + 0.5) | 0];
+        share0[off + 2] = b0 <= 0 ? 0 : b0 >= 1 ? 255 : linToSrgb[(b0 * 4095 + 0.5) | 0];
+        share0[off + 3] = alphaByte;
+
+        const r1 = r - dr;
+        const g1 = g - dg;
+        const b1 = b - db;
+        share1[off] = r1 <= 0 ? 0 : r1 >= 1 ? 255 : linToSrgb[(r1 * 4095 + 0.5) | 0];
+        share1[off + 1] = g1 <= 0 ? 0 : g1 >= 1 ? 255 : linToSrgb[(g1 * 4095 + 0.5) | 0];
+        share1[off + 2] = b1 <= 0 ? 0 : b1 >= 1 ? 255 : linToSrgb[(b1 * 4095 + 0.5) | 0];
+        share1[off + 3] = alphaByte;
+      }
     }
   }
 
@@ -385,8 +430,8 @@ export function splitImageToShares(
 }
 
 /**
- * Averages N shares in exact linear light (sRGB -> Linear -> mean -> sRGB) to simulate
- * human retinal Talbot–Plateau temporal fusion.
+ * Averages N shares in exact linear light (sRGB -> Linear -> mean -> sRGB) using fast LUTs
+ * to simulate human retinal Talbot–Plateau temporal fusion.
  */
 export function reconstructLinearAverage(
   shares: Uint8Array[],
@@ -412,9 +457,10 @@ export function reconstructLinearAverage(
   const n = shares.length;
   const invN = 1 / n;
   const out = new Uint8Array(expectedBytes);
+  const srgbToLin = SRGB_U8_TO_LINEAR;
+  const linToSrgb = LINEAR_TO_SRGB_U8;
 
-  for (let i = 0; i < pixelCount; i++) {
-    const off = i * 4;
+  for (let i = 0, off = 0; i < pixelCount; i++, off += 4) {
     let sumR = 0;
     let sumG = 0;
     let sumB = 0;
@@ -422,15 +468,18 @@ export function reconstructLinearAverage(
 
     for (let s = 0; s < n; s++) {
       const buf = shares[s];
-      sumR += SRGB_TO_LINEAR_U8[buf[off]];
-      sumG += SRGB_TO_LINEAR_U8[buf[off + 1]];
-      sumB += SRGB_TO_LINEAR_U8[buf[off + 2]];
+      sumR += srgbToLin[buf[off]];
+      sumG += srgbToLin[buf[off + 1]];
+      sumB += srgbToLin[buf[off + 2]];
       sumA += buf[off + 3];
     }
 
-    out[off] = Math.round(toSrgb(sumR * invN) * 255);
-    out[off + 1] = Math.round(toSrgb(sumG * invN) * 255);
-    out[off + 2] = Math.round(toSrgb(sumB * invN) * 255);
+    const r = sumR * invN;
+    const g = sumG * invN;
+    const b = sumB * invN;
+    out[off] = r <= 0 ? 0 : r >= 1 ? 255 : linToSrgb[(r * 4095 + 0.5) | 0];
+    out[off + 1] = g <= 0 ? 0 : g >= 1 ? 255 : linToSrgb[(g * 4095 + 0.5) | 0];
+    out[off + 2] = b <= 0 ? 0 : b >= 1 ? 255 : linToSrgb[(b * 4095 + 0.5) | 0];
     out[off + 3] = Math.round(sumA * invN);
   }
 

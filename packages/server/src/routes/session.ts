@@ -45,6 +45,12 @@ interface SessionInitRequestBody {
   safeMode?: unknown;
   redFlashGuard?: unknown;
   tileGrid?: unknown;
+  supportsCompression?: unknown;
+  attentionLock?: unknown;
+  touchHoldReveal?: unknown;
+  apertureEnabled?: unknown;
+  apertureRadius?: unknown;
+  randomizedPhase?: unknown;
   clientSignals?: unknown;
 }
 
@@ -199,6 +205,7 @@ export function createSessionRouter(ctx: ServerContext): Router {
 
     const redFlashGuard =
       body.redFlashGuard !== undefined ? Boolean(body.redFlashGuard) : true;
+    const supportsCompression = body.supportsCompression === true;
 
     const effectiveShareCount =
       mode === 'safe-static' || mode === 'drm-loop'
@@ -218,6 +225,13 @@ export function createSessionRouter(ctx: ServerContext): Router {
       redFlashGuard,
       ...(watermarkText !== undefined ? { watermarkText } : {}),
       ...(watermarkStrength !== undefined ? { watermarkStrength } : {}),
+      ...(typeof body.attentionLock === 'boolean' ? { attentionLock: body.attentionLock } : {}),
+      ...(typeof body.touchHoldReveal === 'boolean' ? { touchHoldReveal: body.touchHoldReveal } : {}),
+      ...(typeof body.apertureEnabled === 'boolean' ? { apertureEnabled: body.apertureEnabled } : {}),
+      ...(typeof body.apertureRadius === 'number' && Number.isFinite(body.apertureRadius)
+        ? { apertureRadius: clamp(body.apertureRadius, 0.05, 1) }
+        : {}),
+      ...(typeof body.randomizedPhase === 'boolean' ? { randomizedPhase: body.randomizedPhase } : {}),
     };
 
     const session = ctx.sessionStore.createSession({
@@ -226,9 +240,14 @@ export function createSessionRouter(ctx: ServerContext): Router {
       height: asset.info.height,
       config,
       effectiveShareCount,
+      supportsCompression,
       client: { ip, userAgent },
       riskScore: risk.score,
     });
+
+    // Pre-warm LRU share cache so WS / HTTP chunk requests hit O(1) cache immediately
+    // and SessionInitResponse exposes accurate serverSplitMs.
+    const prepared = ctx.getPreparedAsset(session);
 
     const isHttps = req.protocol === 'https' || req.headers['x-forwarded-proto'] === 'https';
     const httpProto = isHttps ? 'https' : 'http';
@@ -250,6 +269,8 @@ export function createSessionRouter(ctx: ServerContext): Router {
       shareCount: session.effectiveShareCount,
       width: session.width,
       height: session.height,
+      supportsCompression: session.supportsCompression,
+      ...(prepared !== undefined ? { serverSplitMs: prepared.serverSplitMs } : {}),
     };
 
     res.status(200).json(response);

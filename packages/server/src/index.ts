@@ -49,6 +49,10 @@ const EXPOSED_HEADERS = [
   'X-PhantomFrame-Kid',
   'X-PhantomFrame-Decoy',
   'X-PhantomFrame-Honeypot',
+  'X-Compressed',
+  'X-Raw-Bytes',
+  'X-Wire-Bytes',
+  'X-Server-Split-Ms',
 ].join(', ');
 
 export function createPhantomServer(opts?: PhantomServerOptions): PhantomServerInstance {

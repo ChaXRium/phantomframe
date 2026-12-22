@@ -1,6 +1,8 @@
+import { performance } from 'node:perf_hooks';
 import { describe, expect, it } from 'vitest';
 import {
   REC709_LUMA,
+  SRGB_U8_TO_LINEAR,
   ShareConfig,
   applyPedestal,
   toLinear,
@@ -215,71 +217,95 @@ describe('@phantomframe/perception share-splitter', () => {
     expect(sumAbsDeltaB / pixels).toBeGreaterThan(0.15);
   });
 
-  it('reveals high-contrast watermark in single share while cancelling cleanly in linear average', () => {
+  it('operates watermark-free even with legacy watermark-cancel mode or watermarkMask/watermarkText', () => {
     const w = 128;
     const h = 96;
     const src = createTestPattern(w, h);
     const wmMask = renderWatermarkMask(w, h, 'DO NOT LEAK', { scale: 2, angleDeg: -25 });
+
+    // Legacy watermark-cancel is treated cleanly as watermark-free optical modulation
+    const legacyWithMask = splitImageToShares(
+      src,
+      w,
+      h,
+      makeBaseConfig({
+        mode: 'watermark-cancel',
+        alphaL: 0.85,
+        alphaC: 0.85,
+        epsilon: 0.08,
+        watermarkText: 'DO NOT LEAK',
+      }),
+      { seed: 314, watermarkMask: wmMask },
+    );
+    const cleanSplit = splitImageToShares(
+      src,
+      w,
+      h,
+      makeBaseConfig({
+        mode: 'spatial-temporal-split',
+        alphaL: 0.85,
+        alphaC: 0.85,
+        epsilon: 0.08,
+      }),
+      { seed: 314 },
+    );
+
+    expect(legacyWithMask.mode).toBe('spatial-temporal-split');
+    expect(Buffer.compare(legacyWithMask.shares[0], cleanSplit.shares[0])).toBe(0);
+    expect(Buffer.compare(legacyWithMask.shares[1], cleanSplit.shares[1])).toBe(0);
+
+    // Safe-static also stays 100% watermark-free
+    const safeWithText = splitImageToShares(
+      src,
+      w,
+      h,
+      makeBaseConfig({ mode: 'safe-static', safeMode: true, watermarkText: 'NO OVERLAY' }),
+      { seed: 314, watermarkMask: wmMask },
+    );
+    const safeClean = splitImageToShares(
+      src,
+      w,
+      h,
+      makeBaseConfig({ mode: 'safe-static', safeMode: true }),
+      { seed: 314 },
+    );
+    expect(Buffer.compare(safeWithText.shares[0], safeClean.shares[0])).toBe(0);
+  });
+
+  it('matches RGBA and pre-converted linearRgb paths bit-identically and splits 512x320 in <15ms', () => {
+    const w = 512;
+    const h = 320;
+    const src = createTestPattern(w, h);
+    const linearRgb = new Float32Array(w * h * 3);
+    for (let i = 0, off = 0, loff = 0; i < w * h; i++, off += 4, loff += 3) {
+      linearRgb[loff] = SRGB_U8_TO_LINEAR[src[off]];
+      linearRgb[loff + 1] = SRGB_U8_TO_LINEAR[src[off + 1]];
+      linearRgb[loff + 2] = SRGB_U8_TO_LINEAR[src[off + 2]];
+    }
+
     const cfg = makeBaseConfig({
-      mode: 'watermark-cancel',
-      alphaL: 0.85,
+      mode: 'spatial-temporal-split',
+      alphaL: 0.5,
       alphaC: 0.85,
-      epsilon: 0.08,
+      epsilon: 0.06,
     });
 
-    const result = splitImageToShares(src, w, h, cfg, { seed: 314, watermarkMask: wmMask });
-    const [s0, s1] = result.shares;
-    const avg = reconstructLinearAverage(result.shares, w, h);
-    const targetLinear = buildPedestalTargetLinear(src, cfg.epsilon);
+    // Warm up JIT + lazy blue-noise carrier cache
+    const resRgba = splitImageToShares(src, w, h, cfg, { seed: 4242 });
+    const resLin = splitImageToShares(src, w, h, cfg, { seed: 4242, linearRgb });
+    expect(Buffer.compare(resRgba.shares[0], resLin.shares[0])).toBe(0);
+    expect(Buffer.compare(resRgba.shares[1], resLin.shares[1])).toBe(0);
 
-    let wmSingleErrSum = 0;
-    let wmAvgErrSum = 0;
-    let bgSingleErrSum = 0;
-    let wmCount = 0;
-    let bgCount = 0;
-
-    for (let i = 0; i < w * h; i++) {
-      const off = i * 4;
-      const tOff = i * 3;
-      const s0Diff =
-        (Math.abs(toLinear(s0[off] / 255) - targetLinear[tOff]) +
-          Math.abs(toLinear(s0[off + 1] / 255) - targetLinear[tOff + 1]) +
-          Math.abs(toLinear(s0[off + 2] / 255) - targetLinear[tOff + 2])) /
-        3;
-      const avgDiff =
-        (Math.abs(toLinear(avg[off] / 255) - targetLinear[tOff]) +
-          Math.abs(toLinear(avg[off + 1] / 255) - targetLinear[tOff + 1]) +
-          Math.abs(toLinear(avg[off + 2] / 255) - targetLinear[tOff + 2])) /
-        3;
-
-      // Also verify s0 and s1 are visibly different on watermark pixels.
-      if (wmMask[i] > 0.5) {
-        wmSingleErrSum += s0Diff;
-        wmAvgErrSum += avgDiff;
-        wmCount++;
-      } else {
-        bgSingleErrSum += s0Diff;
-        bgCount++;
-      }
+    // Measure 5 splits and verify median is well below 15ms
+    const times: number[] = [];
+    for (let k = 0; k < 5; k++) {
+      const t0 = performance.now();
+      splitImageToShares(src, w, h, cfg, { seed: 4242 + k, linearRgb });
+      times.push(performance.now() - t0);
     }
-
-    expect(wmCount).toBeGreaterThan(100);
-    expect(bgCount).toBeGreaterThan(100);
-    // Single share reveals strong watermark contrast inside glyph strokes vs clean background.
-    expect(wmSingleErrSum / wmCount).toBeGreaterThan(0.1);
-    expect(bgSingleErrSum / bgCount).toBeLessThan(0.005);
-    // Averaged shares cancel the watermark completely.
-    expect(wmAvgErrSum / wmCount).toBeLessThan(0.004);
-
-    // Ensure s0 and s1 differ strongly on watermark pixels.
-    let shareDiffOnWm = 0;
-    for (let i = 0; i < w * h; i++) {
-      if (wmMask[i] > 0.5) {
-        const off = i * 4;
-        shareDiffOnWm += Math.abs(s0[off + 2] - s1[off + 2]);
-      }
-    }
-    expect(shareDiffOnWm / wmCount).toBeGreaterThan(40);
+    times.sort((a, b) => a - b);
+    const medianMs = times[2];
+    expect(medianMs).toBeLessThan(15);
   });
 
   it('suppresses R-channel luminance flash on saturated red pixels when redFlashGuard is enabled', () => {

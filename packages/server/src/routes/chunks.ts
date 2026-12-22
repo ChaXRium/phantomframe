@@ -1,5 +1,4 @@
 import { Router } from 'express';
-import { applyStreamMask } from '@phantomframe/shared';
 import {
   ServerContext,
   extractClientIp,
@@ -38,25 +37,27 @@ export function createChunksRouter(ctx: ServerContext): Router {
       return null;
     }
 
-    const prepared = ctx.getPreparedAsset(session);
-    if (!prepared) {
+    const bundle = ctx.getPreparedWireBundle(session);
+    if (!bundle) {
       res.status(404).json({ error: `Asset "${session.assetId}" not found` });
       return null;
     }
 
-    return { session, prepared };
+    return { session, bundle };
   };
 
   router.get('/stream/:assetId/lut', (req, res) => {
     const auth = requireAuthorizedStream(req, res);
     if (!auth) return;
 
-    const { session, prepared } = auth;
+    const { session, bundle } = auth;
+    const { prepared } = bundle;
     res.setHeader('Content-Type', 'application/octet-stream');
     res.setHeader('X-Tile-Cols', String(prepared.tileGrid.cols));
     res.setHeader('X-Tile-Rows', String(prepared.tileGrid.rows));
     res.setHeader('X-Stream-Seed', String(session.streamSeed));
     res.setHeader('X-PhantomFrame-Epoch', String(session.epoch));
+    res.setHeader('X-Server-Split-Ms', String(prepared.serverSplitMs));
     res.status(200).send(Buffer.from(prepared.tileLutRgba));
   });
 
@@ -64,22 +65,22 @@ export function createChunksRouter(ctx: ServerContext): Router {
     const auth = requireAuthorizedStream(req, res);
     if (!auth) return;
 
-    const { session, prepared } = auth;
+    const { session, bundle } = auth;
+    const { prepared, maskedShares, compressed, stats } = bundle;
     const index = Number.parseInt(req.params.index, 10);
     if (
       !Number.isInteger(index) ||
       String(index) !== req.params.index ||
       index < 0 ||
-      index >= prepared.scrambledShares.length
+      index >= maskedShares.length
     ) {
       res.status(404).json({
-        error: `Share index "${req.params.index}" out of range (0..${prepared.scrambledShares.length - 1})`,
+        error: `Share index "${req.params.index}" out of range (0..${maskedShares.length - 1})`,
       });
       return;
     }
 
-    const maskSeed = (session.streamSeed ^ (index + 1)) >>> 0;
-    const masked = applyStreamMask(prepared.scrambledShares[index], maskSeed);
+    const maskedPayload = maskedShares[index];
 
     res.setHeader('Content-Type', 'application/octet-stream');
     res.setHeader('X-Share-Index', String(index));
@@ -88,23 +89,20 @@ export function createChunksRouter(ctx: ServerContext): Router {
     res.setHeader('X-Height', String(prepared.height));
     res.setHeader('X-Stream-Seed', String(session.streamSeed));
     res.setHeader('X-PhantomFrame-Epoch', String(session.epoch));
-    res.status(200).send(Buffer.from(masked));
+    res.setHeader('X-Raw-Bytes', String(prepared.scrambledShares[index].byteLength));
+    res.setHeader('X-Wire-Bytes', String(maskedPayload.byteLength));
+    res.setHeader('X-Server-Split-Ms', String(stats.serverSplitMs));
+    if (compressed) {
+      res.setHeader('X-Compressed', 'deflate-raw');
+    }
+    res.status(200).send(Buffer.from(maskedPayload));
   });
 
+  // Watermark planes are disabled in the watermark-free v2 pipeline -> 204 No Content.
   router.get('/stream/:assetId/watermark', (req, res) => {
     const auth = requireAuthorizedStream(req, res);
     if (!auth) return;
-
-    const { session, prepared } = auth;
-    const wmSeed = (session.streamSeed ^ 0x574d) >>> 0;
-    const masked = applyStreamMask(prepared.watermarkRgba, wmSeed);
-
-    res.setHeader('Content-Type', 'application/octet-stream');
-    res.setHeader('X-Width', String(prepared.width));
-    res.setHeader('X-Height', String(prepared.height));
-    res.setHeader('X-Stream-Seed', String(session.streamSeed));
-    res.setHeader('X-PhantomFrame-Epoch', String(session.epoch));
-    res.status(200).send(Buffer.from(masked));
+    res.status(204).end();
   });
 
   return router;

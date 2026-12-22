@@ -32,6 +32,11 @@ export interface ShareConfig {
   safeMode: boolean;
   redFlashGuard: boolean;
   targetHz?: RefreshBucket;
+  attentionLock?: boolean;
+  touchHoldReveal?: boolean;
+  apertureEnabled?: boolean;
+  apertureRadius?: number;
+  randomizedPhase?: boolean;
 }
 
 export interface SafetyStatus {
@@ -84,6 +89,16 @@ export interface SessionInitResponse {
   shareCount: number;
   width: number;
   height: number;
+  supportsCompression?: boolean;
+  serverSplitMs?: number;
+}
+
+export interface WirePerformanceStats {
+  serverSplitMs: number;
+  rawBytes: number;
+  wireBytes: number;
+  compressionRatio: number;
+  compressed: boolean;
 }
 
 export type TamperEventType =

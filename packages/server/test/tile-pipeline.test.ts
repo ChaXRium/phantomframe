@@ -16,14 +16,23 @@ import {
   BotGuard,
   SAMPLE_ASSET_HEIGHT,
   SAMPLE_ASSET_WIDTH,
+  SessionShareCache,
   SessionStore,
   prepareProtectedAsset,
   scrambleRgbaTiles,
   unscrambleRgbaTiles,
 } from '../src/index.js';
 
-describe('tile-pipeline & forensic watermark invariants', () => {
+describe('tile-pipeline & watermark-free fast pipeline invariants', () => {
   const registry = new AssetRegistry();
+
+  it('pre-caches linearRgb on registered assets', () => {
+    const observatory = registry.getAsset('observatory');
+    expect(observatory).toBeDefined();
+    expect(observatory!.linearRgb).toBeInstanceOf(Float32Array);
+    expect(observatory!.linearRgb.length).toBe(SAMPLE_ASSET_WIDTH * SAMPLE_ASSET_HEIGHT * 3);
+    expect(observatory!.linearRgb[0]).toBeCloseTo(toLinear(observatory!.rgba[0] / 255), 5);
+  });
 
   it('scrambleRgbaTiles + encodeTileLutRgba + unscrambleRgbaTiles is 100% lossless', () => {
     const observatory = registry.getAsset('observatory');
@@ -60,11 +69,11 @@ describe('tile-pipeline & forensic watermark invariants', () => {
         rows,
         lutRgba,
       );
-      expect(unscrambled).toEqual(rgba);
+      expect(Buffer.compare(unscrambled, rgba)).toBe(0);
     }
   });
 
-  it('prepareProtectedAsset recovers asset in linear average and preserves forensic watermark', () => {
+  it('prepareProtectedAsset runs watermark-free, records serverSplitMs, and recovers clean artwork in linear average', () => {
     const blueprint = registry.getAsset('blueprint')!;
     const width = blueprint.info.width;
     const height = blueprint.info.height;
@@ -77,21 +86,31 @@ describe('tile-pipeline & forensic watermark invariants', () => {
       alphaC: 0.85,
       epsilon: 0.06,
       tileGrid: { cols: 8, rows: 8 },
-      watermarkText: 'CONFIDENTIAL DEMO',
+      watermarkText: 'IGNORED IN V2',
       safeMode: false,
       redFlashGuard: true,
     };
 
-    const prepared = prepareProtectedAsset(blueprint.rgba, width, height, config, {
-      streamSeed: 0xdead_beef,
-      forensicTag,
-      epoch: 1,
-    });
+    const prepared = prepareProtectedAsset(
+      blueprint.rgba,
+      width,
+      height,
+      config,
+      {
+        streamSeed: 0xdead_beef,
+        forensicTag,
+        epoch: 1,
+      },
+      { linearRgb: blueprint.linearRgb },
+    );
 
     expect(prepared.shareCount).toBe(2);
     expect(prepared.scrambledShares).toHaveLength(2);
     expect(prepared.tileLutRgba.byteLength).toBe(8 * 8 * 4);
-    expect(prepared.watermarkRgba.byteLength).toBe(width * height * 4);
+    // Watermark plane allocation is completely eliminated
+    expect(prepared.watermarkRgba.byteLength).toBe(0);
+    expect(prepared.serverSplitMs).toBeGreaterThanOrEqual(0);
+    expect(Number.isFinite(prepared.serverSplitMs)).toBe(true);
 
     // Unscramble both shares using only the GPU LUT texture
     const unscrambledShares = prepared.scrambledShares.map((share) =>
@@ -105,7 +124,7 @@ describe('tile-pipeline & forensic watermark invariants', () => {
       ),
     );
 
-    // Linear-light Talbot-Plateau average recovers the pedestal-compressed image
+    // Linear-light Talbot-Plateau average recovers the exact pedestal-compressed image cleanly
     const reconstructed = reconstructLinearAverage(unscrambledShares, width, height);
 
     let absLinErrSum = 0;
@@ -119,24 +138,21 @@ describe('tile-pipeline & forensic watermark invariants', () => {
       }
     }
     const meanLinearAbsError = absLinErrSum / (pixelCount * 3);
-    expect(meanLinearAbsError).toBeLessThan(0.03);
+    // Without forensic watermark perturbation, linear MAE is pure <=1-LSB quantization (~0.001)
+    expect(meanLinearAbsError).toBeLessThan(0.005);
 
-    // Forensic watermark survives share splitting, tile scrambling, unscrambling & linear fusion
-    const trueScore = detectForensicWatermarkScore(reconstructed, width, height, forensicTag);
-    const falseScore = detectForensicWatermarkScore(reconstructed, width, height, 'PF-WRONG999');
-    expect(trueScore).toBeGreaterThan(0.18);
-    expect(Math.abs(falseScore)).toBeLessThan(0.05);
-    expect(trueScore).toBeGreaterThan(falseScore + 0.15);
+    // Verify forensic CPU watermark pass was NOT executed on the hot path
+    const score = detectForensicWatermarkScore(reconstructed, width, height, forensicTag);
+    expect(Math.abs(score)).toBeLessThan(0.08);
   });
 
-  it('supports 3-share zero-leakage-crypto with lossless tile LUT and forensic persistence', () => {
+  it('supports 3-share zero-leakage-crypto with lossless tile LUT and fast LRU SessionShareCache', () => {
     const botanical = registry.getAsset('botanical')!;
     const width = botanical.info.width;
     const height = botanical.info.height;
     expect(width).toBe(SAMPLE_ASSET_WIDTH);
     expect(height).toBe(SAMPLE_ASSET_HEIGHT);
 
-    const forensicTag = 'PF-ZLC30001';
     const config: ShareConfig = {
       mode: 'zero-leakage-crypto',
       shareCount: 3,
@@ -148,21 +164,43 @@ describe('tile-pipeline & forensic watermark invariants', () => {
       redFlashGuard: true,
     };
 
-    const prepared = prepareProtectedAsset(botanical.rgba, width, height, config, {
-      streamSeed: 0x00c0_ffee,
-      forensicTag,
-      epoch: 2,
-    });
+    const prepared = prepareProtectedAsset(
+      botanical.rgba,
+      width,
+      height,
+      config,
+      {
+        streamSeed: 0x00c0_ffee,
+        forensicTag: 'PF-ZLC30001',
+        epoch: 2,
+      },
+      { linearRgb: botanical.linearRgb },
+    );
 
     expect(prepared.shareCount).toBe(3);
     expect(prepared.scrambledShares).toHaveLength(3);
+    expect(prepared.watermarkRgba.byteLength).toBe(0);
+    expect(prepared.serverSplitMs).toBeGreaterThanOrEqual(0);
 
     const unscrambled = prepared.scrambledShares.map((s) =>
       unscrambleRgbaTiles(s, width, height, 8, 8, prepared.tileLutRgba),
     );
     const reconstructed = reconstructLinearAverage(unscrambled, width, height);
-    const score = detectForensicWatermarkScore(reconstructed, width, height, forensicTag);
-    expect(score).toBeGreaterThan(0.15);
+    expect(reconstructed.byteLength).toBe(botanical.rgba.byteLength);
+
+    // Validate SessionShareCache LRU eviction and session eviction
+    const cache = new SessionShareCache(2);
+    cache.set('sess-a', 1, prepared);
+    cache.set('sess-b', 1, prepared);
+    expect(cache.size).toBe(2);
+    // Touch sess-a so sess-b becomes LRU
+    expect(cache.get('sess-a', 1)?.prepared).toBe(prepared);
+    cache.set('sess-c', 1, prepared);
+    expect(cache.size).toBe(2);
+    expect(cache.get('sess-b', 1)).toBeUndefined();
+    expect(cache.get('sess-a', 1)?.prepared).toBe(prepared);
+    expect(cache.evictSession('sess-a')).toBe(1);
+    expect(cache.get('sess-a', 1)).toBeUndefined();
   });
 });
 
@@ -174,6 +212,7 @@ describe('SessionStore & BotGuard unit tests', () => {
       width: 512,
       height: 320,
       effectiveShareCount: 2,
+      supportsCompression: true,
       client: { ip: '::ffff:127.0.0.1', userAgent: 'Vitest' },
       config: {
         mode: 'chromatic-metamer',
@@ -186,6 +225,7 @@ describe('SessionStore & BotGuard unit tests', () => {
         redFlashGuard: true,
       },
     });
+    expect(session.supportsCompression).toBe(true);
 
     // Normalized IPv4 matches ::ffff:127.0.0.1
     const ok = store.verifyToken(session.token, { ip: '127.0.0.1' });

@@ -1,14 +1,19 @@
+import { inflateRawSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { PNG } from 'pngjs';
 import WebSocket from 'ws';
 import {
   type DecodedFrame,
+  FRAME_FLAG_COMPRESSED,
+  FRAME_FLAG_NONE,
   FrameOpcode,
   type SessionInitResponse,
+  applyPedestal,
   applyStreamMask,
   bytesToBase64Url,
   decodeFrame,
   encodeFrame,
+  toLinear,
 } from '@phantomframe/shared';
 import {
   aes128CtrCrypt,
@@ -17,10 +22,7 @@ import {
   inspectIsoBoxes,
   parseClearKeyLicensePayload,
 } from '@phantomframe/drm';
-import {
-  detectForensicWatermarkScore,
-  reconstructLinearAverage,
-} from '@phantomframe/perception';
+import { reconstructLinearAverage } from '@phantomframe/perception';
 import {
   type PhantomServerInstance,
   createPhantomServer,
@@ -150,11 +152,33 @@ describe('@phantomframe/server HTTP + WebSocket + DRM integration', () => {
     expect(init.shareCount).toBe(2);
     expect(init.tileGrid).toEqual({ cols: 8, rows: 8 });
     expect(init.wsUrl).toContain('/ws/stream?token=');
+    expect(init.supportsCompression).toBe(false);
+    expect(typeof init.serverSplitMs).toBe('number');
+    expect(init.serverSplitMs!).toBeGreaterThanOrEqual(0);
 
-    // 1. Connect over binary WebSocket and receive initial 5 frames:
-    //    HANDSHAKE_META + TILE_LUT + 2x SHARE_CHUNK + WATERMARK_PLANE
+    // 1. Connect over binary WebSocket and receive initial 4 watermark-free frames:
+    //    HANDSHAKE_META + TILE_LUT + 2x SHARE_CHUNK (ZERO WATERMARK_PLANE frames!)
     const ws = new WebSocket(init.wsUrl);
-    const initialFrames = await collectWsFrames(ws, 5);
+    const initialFrames = await collectWsFrames(ws, 4);
+
+    // Ensure no trailing 0x04 WATERMARK_PLANE arrives
+    let extraWatermarkReceived = false;
+    const wmSpy = (data: WebSocket.RawData): void => {
+      const bytes =
+        data instanceof Uint8Array
+          ? data
+          : Array.isArray(data)
+            ? Buffer.concat(data)
+            : new Uint8Array(data as ArrayBuffer);
+      if (decodeFrame(bytes).opcode === FrameOpcode.WATERMARK_PLANE) {
+        extraWatermarkReceived = true;
+      }
+    };
+    ws.on('message', wmSpy);
+    await new Promise((r) => setTimeout(r, 40));
+    ws.off('message', wmSpy);
+    expect(extraWatermarkReceived).toBe(false);
+    expect(initialFrames.some((f) => f.opcode === FrameOpcode.WATERMARK_PLANE)).toBe(false);
 
     expect(initialFrames[0].opcode).toBe(FrameOpcode.HANDSHAKE_META);
     const meta = JSON.parse(textDecoder.decode(initialFrames[0].payload)) as {
@@ -170,11 +194,20 @@ describe('@phantomframe/server HTTP + WebSocket + DRM integration', () => {
       effectiveAlphaL: number;
       effectiveAlphaC: number;
       epoch: number;
+      serverSplitMs: number;
+      rawBytes: number;
+      wireBytes: number;
+      compressionRatio: number;
+      compressed: boolean;
     };
     expect(meta.sessionId).toBe(init.sessionId);
     expect(meta.assetId).toBe('observatory');
     expect(meta.forensicTag).toBe(init.forensicTag);
     expect(meta.epoch).toBe(1);
+    expect(meta.compressed).toBe(false);
+    expect(meta.rawBytes).toBe(512 * 320 * 4 * 2);
+    expect(meta.wireBytes).toBe(meta.rawBytes);
+    expect(meta.serverSplitMs).toBeGreaterThanOrEqual(0);
 
     expect(initialFrames[1].opcode).toBe(FrameOpcode.TILE_LUT);
     const wsLut = initialFrames[1].payload;
@@ -184,6 +217,7 @@ describe('@phantomframe/server HTTP + WebSocket + DRM integration', () => {
     const unscrambledShares: Uint8Array[] = [];
     for (let i = 0; i < 2; i++) {
       expect(shareFrames[i].opcode).toBe(FrameOpcode.SHARE_CHUNK);
+      expect(shareFrames[i].flags).toBe(FRAME_FLAG_NONE);
       const payload = shareFrames[i].payload;
       expect(payload[0]).toBe(i); // shareIndex
       expect(payload[1]).toBe(2); // shareCount
@@ -203,22 +237,20 @@ describe('@phantomframe/server HTTP + WebSocket + DRM integration', () => {
       unscrambledShares.push(unscrambled);
     }
 
-    expect(initialFrames[4].opcode).toBe(FrameOpcode.WATERMARK_PLANE);
-    const wsWmUnmasked = applyStreamMask(
-      initialFrames[4].payload,
-      (meta.streamSeed ^ 0x574d) >>> 0,
-    );
-    expect(wsWmUnmasked.byteLength).toBe(512 * 320 * 4);
-
-    // Reconstruct linear average and verify forensic watermark is detectable
+    // Reconstruct linear average and verify clean watermark-free fidelity against original observatory
     const reconstructed = reconstructLinearAverage(unscrambledShares, meta.width, meta.height);
-    const forensicScore = detectForensicWatermarkScore(
-      reconstructed,
-      meta.width,
-      meta.height,
-      meta.forensicTag,
-    );
-    expect(forensicScore).toBeGreaterThan(0.2);
+    const origObs = server.assets.getAsset('observatory')!.rgba;
+    let absLinErr = 0;
+    for (let i = 0; i < meta.width * meta.height; i++) {
+      const off = i * 4;
+      for (let c = 0; c < 3; c++) {
+        absLinErr += Math.abs(
+          applyPedestal(toLinear(origObs[off + c] / 255), 0.06) -
+            toLinear(reconstructed[off + c] / 255),
+        );
+      }
+    }
+    expect(absLinErr / (meta.width * meta.height * 3)).toBeLessThan(0.005);
 
     // 2. HTTP chunk fallback endpoints must match exact WS bytes & headers
     const lutRes = await fetch(`${init.fallbackChunkUrl}/lut`, {
@@ -241,18 +273,18 @@ describe('@phantomframe/server HTTP + WebSocket + DRM integration', () => {
     expect(chunk0Res.headers.get('x-share-count')).toBe('2');
     expect(chunk0Res.headers.get('x-width')).toBe('512');
     expect(chunk0Res.headers.get('x-height')).toBe('320');
+    expect(chunk0Res.headers.get('x-compressed')).toBeNull();
     const httpChunk0 = new Uint8Array(await chunk0Res.arrayBuffer());
     expect(Buffer.compare(httpChunk0, shareFrames[0].payload.subarray(4))).toBe(0);
 
+    // Watermark plane HTTP endpoint returns 204 No Content
     const wmRes = await fetch(`${init.fallbackChunkUrl}/watermark`, {
       headers: { Authorization: `Bearer ${init.sessionToken}` },
     });
-    expect(wmRes.status).toBe(200);
-    const httpWm = new Uint8Array(await wmRes.arrayBuffer());
-    expect(Buffer.compare(httpWm, initialFrames[4].payload)).toBe(0);
+    expect(wmRes.status).toBe(204);
 
-    // 3. Epoch rotation over live WebSocket pushes ROTATE_EPOCH + fresh LUT + chunks + watermark
-    const rotationPromise = collectWsFrames(ws, 5);
+    // 3. Epoch rotation over live WebSocket pushes ROTATE_EPOCH + fresh LUT + 2x chunks (ZERO WATERMARK_PLANE)
+    const rotationPromise = collectWsFrames(ws, 4);
     expect(server.rotateSessionEpoch(init.sessionId)).toBe(true);
     const rotatedFrames = await rotationPromise;
     expect(rotatedFrames[0].opcode).toBe(FrameOpcode.ROTATE_EPOCH);
@@ -265,7 +297,103 @@ describe('@phantomframe/server HTTP + WebSocket + DRM integration', () => {
     expect(rotatedFrames[1].opcode).toBe(FrameOpcode.TILE_LUT);
     expect(rotatedFrames[2].opcode).toBe(FrameOpcode.SHARE_CHUNK);
     expect(rotatedFrames[3].opcode).toBe(FrameOpcode.SHARE_CHUNK);
-    expect(rotatedFrames[4].opcode).toBe(FrameOpcode.WATERMARK_PLANE);
+    expect(rotatedFrames.some((f) => f.opcode === FrameOpcode.WATERMARK_PLANE)).toBe(false);
+
+    ws.close();
+  });
+
+  it('compresses SHARE_CHUNK payloads with deflate-raw BEFORE masking when supportsCompression: true (WS + HTTP)', async () => {
+    const initRes = await fetch(`${baseUrl}/api/session/init`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        assetId: 'blueprint',
+        mode: 'chromatic-metamer',
+        shareCount: 2,
+        alphaC: 0.85,
+        supportsCompression: true,
+      }),
+    });
+    expect(initRes.status).toBe(200);
+    const init = (await initRes.json()) as SessionInitResponse;
+    expect(init.supportsCompression).toBe(true);
+    expect(typeof init.serverSplitMs).toBe('number');
+
+    const ws = new WebSocket(init.wsUrl);
+    const frames = await collectWsFrames(ws, 4);
+    expect(frames.some((f) => f.opcode === FrameOpcode.WATERMARK_PLANE)).toBe(false);
+
+    expect(frames[0].opcode).toBe(FrameOpcode.HANDSHAKE_META);
+    const meta = JSON.parse(textDecoder.decode(frames[0].payload)) as {
+      streamSeed: number;
+      width: number;
+      height: number;
+      tileGrid: { cols: number; rows: number };
+      serverSplitMs: number;
+      rawBytes: number;
+      wireBytes: number;
+      compressionRatio: number;
+      compressed: boolean;
+    };
+    expect(meta.compressed).toBe(true);
+    expect(meta.rawBytes).toBe(512 * 320 * 4 * 2);
+    // Deflate-raw before XOR masking dramatically shrinks structured share bytes
+    expect(meta.wireBytes).toBeLessThan(meta.rawBytes * 0.75);
+    expect(meta.compressionRatio).toBeGreaterThan(1.3);
+
+    const wsLut = frames[1].payload;
+    const unscrambledShares: Uint8Array[] = [];
+
+    for (let i = 0; i < 2; i++) {
+      const shareFrame = frames[2 + i];
+      expect(shareFrame.opcode).toBe(FrameOpcode.SHARE_CHUNK);
+      expect(shareFrame.flags).toBe(FRAME_FLAG_COMPRESSED);
+      expect(shareFrame.payload[0]).toBe(i);
+      expect(shareFrame.payload[1]).toBe(2);
+
+      // Unmask -> inflateRawSync -> unscrambleRgbaTiles
+      const maskedDeflated = shareFrame.payload.subarray(4);
+      expect(maskedDeflated.byteLength).toBeLessThan(512 * 320 * 4);
+      const deflated = applyStreamMask(maskedDeflated, (meta.streamSeed ^ (i + 1)) >>> 0);
+      const inflated = new Uint8Array(inflateRawSync(deflated));
+      expect(inflated.byteLength).toBe(512 * 320 * 4);
+
+      const unscrambled = unscrambleRgbaTiles(
+        inflated,
+        meta.width,
+        meta.height,
+        meta.tileGrid.cols,
+        meta.tileGrid.rows,
+        wsLut,
+      );
+      unscrambledShares.push(unscrambled);
+
+      // HTTP fallback chunk must expose X-Compressed: deflate-raw and return identical cached wire bytes!
+      const httpChunkRes = await fetch(
+        `${init.fallbackChunkUrl}/chunk/${i}?token=${encodeURIComponent(init.sessionToken)}`,
+      );
+      expect(httpChunkRes.status).toBe(200);
+      expect(httpChunkRes.headers.get('x-compressed')).toBe('deflate-raw');
+      expect(Number(httpChunkRes.headers.get('x-raw-bytes'))).toBe(512 * 320 * 4);
+      expect(Number(httpChunkRes.headers.get('x-wire-bytes'))).toBe(maskedDeflated.byteLength);
+      const httpChunkBytes = new Uint8Array(await httpChunkRes.arrayBuffer());
+      expect(Buffer.compare(httpChunkBytes, maskedDeflated)).toBe(0);
+    }
+
+    // Reconstructed linear average matches original blueprint cleanly
+    const reconstructed = reconstructLinearAverage(unscrambledShares, meta.width, meta.height);
+    const origBp = server.assets.getAsset('blueprint')!.rgba;
+    let absLinErr = 0;
+    for (let i = 0; i < meta.width * meta.height; i++) {
+      const off = i * 4;
+      for (let c = 0; c < 3; c++) {
+        absLinErr += Math.abs(
+          applyPedestal(toLinear(origBp[off + c] / 255), 0.06) -
+            toLinear(reconstructed[off + c] / 255),
+        );
+      }
+    }
+    expect(absLinErr / (meta.width * meta.height * 3)).toBeLessThan(0.005);
 
     ws.close();
   });
@@ -380,7 +508,7 @@ describe('@phantomframe/server HTTP + WebSocket + DRM integration', () => {
     });
     const init = (await initRes.json()) as SessionInitResponse;
     const ws = new WebSocket(init.wsUrl);
-    await collectWsFrames(ws, 5); // drain initial handshake + shares + watermark
+    await collectWsFrames(ws, 4); // drain initial handshake + LUT + 2x shares (no watermark plane)
 
     const revokePromise = collectWsFrames(ws, 1);
 

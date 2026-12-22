@@ -25,6 +25,7 @@ export interface CreateSessionInput {
   height: number;
   config: ShareConfig;
   effectiveShareCount: number;
+  supportsCompression?: boolean;
   client?: SessionClientContext;
   riskScore?: number;
 }
@@ -37,6 +38,7 @@ export interface SessionRecord {
   height: number;
   config: ShareConfig;
   effectiveShareCount: number;
+  supportsCompression: boolean;
   ipHash: string;
   fingerprintHash: string;
   streamSeed: number;
@@ -154,6 +156,7 @@ export class SessionStore {
         tileGrid: { ...input.config.tileGrid },
       },
       effectiveShareCount: input.effectiveShareCount,
+      supportsCompression: Boolean(input.supportsCompression),
       ipHash,
       fingerprintHash,
       streamSeed,

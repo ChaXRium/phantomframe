@@ -22,8 +22,15 @@ export interface ExposureBalancedClockOptions {
   shareCount?: number;
   /** Number of complete share cycles/pairs between LCD Vcom DC-balance UV jitter rotations (default: 60). */
   jitterPeriodPairs?: number;
-  /** Deterministic seed for UV jitter rotation. */
+  /** Deterministic seed for UV jitter rotation and balanced phase shuffling. */
   seed?: number;
+  /**
+   * Enables Zero-DC Balanced Pair/Cycle Shuffle (default: true).
+   * Each 2-frame pair randomly selects (0, 1) or (1, 0) (and for N>=3 shuffles each N-frame
+   * permutation), guaranteeing exact zero net exposure drift every N frames while breaking
+   * 30fps/60fps screen-recorder phase-locking on high-refresh displays.
+   */
+  randomizedPhase?: boolean;
 }
 
 export interface ClockTickResult {
@@ -48,6 +55,7 @@ const MIN_VALID_DT_MS = 2;
 const MAX_VALID_DT_MS = 50;
 const MAX_TRACKED_DROP_DT_MS = 1000;
 const DEFAULT_CLOCK_SEED = 0x5046_434c; // 'PFCL'
+const PHASE_SEED_SALT = 0x5be0_cd19; // SHA-256 H7 constant for independent phase PRNG stream
 
 /**
  * Buckets a measured display refresh rate (Hz) into canonical PhantomFrame tiers.
@@ -222,13 +230,17 @@ export class ExposureBalancedClock {
   private shareCount: number;
   private readonly jitterPeriodPairs: number;
   private readonly seed: number;
+  private randomizedPhase: boolean;
   private rand: () => number;
+  private phaseRand: () => number;
 
   private prevTimestampMs: number | null = null;
   private prevSign: 1 | -1 = -1;
   private exposureError = 0;
   private shareIndex = 0;
   private shareExposures: number[];
+  private cycleQueue: number[] = [];
+  private cycleCursor = 0;
   private frameCount = 0;
   private ticksSinceJitter = 0;
   private uvJitter: [number, number] = [0, 0];
@@ -237,8 +249,26 @@ export class ExposureBalancedClock {
     this.shareCount = Math.max(2, Math.min(4, Math.round(opts?.shareCount ?? 2)));
     this.jitterPeriodPairs = Math.max(1, Math.round(opts?.jitterPeriodPairs ?? 60));
     this.seed = (opts?.seed ?? DEFAULT_CLOCK_SEED) >>> 0;
+    this.randomizedPhase = opts?.randomizedPhase ?? true;
     this.rand = createPrng(this.seed);
+    this.phaseRand = createPrng((this.seed ^ PHASE_SEED_SALT) >>> 0);
     this.shareExposures = new Array<number>(this.shareCount).fill(0);
+  }
+
+  private refillCycleQueue(): void {
+    const n = this.shareCount;
+    const arr = new Array<number>(n);
+    for (let i = 0; i < n; i++) arr[i] = i;
+    if (this.randomizedPhase) {
+      for (let i = n - 1; i > 0; i--) {
+        const j = Math.floor(this.phaseRand() * (i + 1));
+        const tmp = arr[i];
+        arr[i] = arr[j];
+        arr[j] = tmp;
+      }
+    }
+    this.cycleQueue = arr;
+    this.cycleCursor = 0;
   }
 
   setShareCount(shareCount: number): void {
@@ -246,10 +276,20 @@ export class ExposureBalancedClock {
     if (clamped !== this.shareCount) {
       this.shareCount = clamped;
       this.shareExposures = new Array<number>(this.shareCount).fill(0);
+      this.cycleQueue = [];
+      this.cycleCursor = 0;
       this.shareIndex = 0;
       this.exposureError = 0;
       this.prevSign = -1;
     }
+  }
+
+  setRandomizedPhase(enabled: boolean): void {
+    this.randomizedPhase = enabled;
+  }
+
+  isRandomizedPhase(): boolean {
+    return this.randomizedPhase;
   }
 
   getUvJitter(): readonly [number, number] {
@@ -271,9 +311,15 @@ export class ExposureBalancedClock {
 
     if (this.prevTimestampMs === null) {
       this.prevTimestampMs = nowMs;
-      nextSign = 1;
-      nextIndex = 0;
       this.exposureError = 0;
+      if (this.shareCount === 2) {
+        nextSign = this.randomizedPhase ? (this.phaseRand() < 0.5 ? 1 : -1) : 1;
+        nextIndex = nextSign > 0 ? 0 : 1;
+      } else {
+        this.refillCycleQueue();
+        nextIndex = this.cycleQueue[this.cycleCursor++];
+        nextSign = nextIndex % 2 === 0 ? 1 : -1;
+      }
     } else {
       const dt = Math.max(0, nowMs - this.prevTimestampMs);
       this.prevTimestampMs = nowMs;
@@ -284,12 +330,16 @@ export class ExposureBalancedClock {
           -4,
           Math.min(4, this.exposureError + this.prevSign * heldFrames),
         );
-        nextSign =
-          this.exposureError > 0
-            ? -1
-            : this.exposureError < 0
-              ? 1
-              : (this.prevSign === 1 ? -1 : 1);
+        if (this.exposureError > 0) {
+          nextSign = -1;
+        } else if (this.exposureError < 0) {
+          nextSign = 1;
+        } else if (this.randomizedPhase) {
+          // Exact zero-DC pair boundary: randomly choose (0, 1) or (1, 0) pair order.
+          nextSign = this.phaseRand() < 0.5 ? 1 : -1;
+        } else {
+          nextSign = this.prevSign === 1 ? -1 : 1;
+        }
         nextIndex = nextSign > 0 ? 0 : 1;
       } else {
         this.shareExposures[this.shareIndex] += heldFrames;
@@ -298,25 +348,48 @@ export class ExposureBalancedClock {
           if (this.shareExposures[i] < minExp) minExp = this.shareExposures[i];
         }
         let maxExp = 0;
+        let minCount = 0;
         for (let i = 0; i < this.shareCount; i++) {
           this.shareExposures[i] = Math.min(4, this.shareExposures[i] - minExp);
           if (this.shareExposures[i] > maxExp) maxExp = this.shareExposures[i];
+          if (this.shareExposures[i] === 0) minCount++;
         }
 
-        // Choose the most under-exposed share, breaking ties via round-robin.
-        let chosen = (this.shareIndex + 1) % this.shareCount;
-        let bestExp = this.shareExposures[chosen];
-        for (let offset = 2; offset <= this.shareCount; offset++) {
-          const idx = (this.shareIndex + offset) % this.shareCount;
-          if (this.shareExposures[idx] < bestExp) {
-            bestExp = this.shareExposures[idx];
-            chosen = idx;
+        let chosen: number;
+        if (this.randomizedPhase) {
+          if (minCount === this.shareCount) {
+            // Exact N-frame zero-drift cycle boundary: shuffle a fresh permutation of [0..N-1].
+            this.refillCycleQueue();
+            chosen = this.cycleQueue[this.cycleCursor++];
+          } else if (
+            this.cycleCursor < this.cycleQueue.length &&
+            this.shareExposures[this.cycleQueue[this.cycleCursor]] === 0
+          ) {
+            chosen = this.cycleQueue[this.cycleCursor++];
+          } else {
+            // Frame-drop recovery: randomly pick among the most under-exposed shares (exposure === 0).
+            const underExposed: number[] = [];
+            for (let i = 0; i < this.shareCount; i++) {
+              if (this.shareExposures[i] === 0) underExposed.push(i);
+            }
+            chosen = underExposed[Math.floor(this.phaseRand() * underExposed.length)] ?? 0;
+          }
+        } else {
+          // Deterministic round-robin tie-breaking for the most under-exposed share.
+          chosen = (this.shareIndex + 1) % this.shareCount;
+          let bestExp = this.shareExposures[chosen];
+          for (let offset = 2; offset <= this.shareCount; offset++) {
+            const idx = (this.shareIndex + offset) % this.shareCount;
+            if (this.shareExposures[idx] < bestExp) {
+              bestExp = this.shareExposures[idx];
+              chosen = idx;
+            }
           }
         }
 
         nextIndex = chosen;
         nextSign = nextIndex % 2 === 0 ? 1 : -1;
-        this.exposureError = Math.max(-4, Math.min(4, maxExp - bestExp));
+        this.exposureError = Math.max(-4, Math.min(4, maxExp));
       }
     }
 
@@ -354,11 +427,14 @@ export class ExposureBalancedClock {
 
   reset(): void {
     this.rand = createPrng(this.seed);
+    this.phaseRand = createPrng((this.seed ^ PHASE_SEED_SALT) >>> 0);
     this.prevTimestampMs = null;
     this.prevSign = -1;
     this.exposureError = 0;
     this.shareIndex = 0;
     this.shareExposures = new Array<number>(this.shareCount).fill(0);
+    this.cycleQueue = [];
+    this.cycleCursor = 0;
     this.frameCount = 0;
     this.ticksSinceJitter = 0;
     this.uvJitter = [0, 0];

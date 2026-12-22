@@ -2,6 +2,19 @@ export const PROTOCOL_MAGIC_0 = 0x50; // 'P'
 export const PROTOCOL_MAGIC_1 = 0x46; // 'F'
 export const FRAME_HEADER_BYTES = 12;
 
+/** No special payload flags (raw/uncompressed payload). */
+export const FRAME_FLAG_NONE = 0x00;
+
+/**
+ * Indicates deflate-raw compressed payload.
+ * For `SHARE_CHUNK` (0x03) with `FRAME_FLAG_COMPRESSED`:
+ *   - bytes `[0..3]` are `[shareIndex, shareCount, 0, 0]` (uncompressed chunk subheader)
+ *   - bytes `[4..]` are `applyStreamMask(deflateRaw(shareRgba), (streamSeed ^ (shareIndex + 1)) >>> 0)`
+ * Applying XOR stream masking AFTER deflate-raw preserves full compression efficiency on
+ * structured image/share tiles before obfuscating the wire bytes.
+ */
+export const FRAME_FLAG_COMPRESSED = 0x01;
+
 export enum FrameOpcode {
   HANDSHAKE_META = 0x01,
   TILE_LUT = 0x02,
