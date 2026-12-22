@@ -4,6 +4,7 @@ import type { ViewerStatus } from '@phantomframe/client-sdk';
 import {
   HONEST_THREAT_MODEL,
   MODE_PRESETS,
+  toDemoMode,
   detectReducedMotionPreference,
 } from './demo-helpers.js';
 import { ViewerStageController } from './components/viewer-stage.js';
@@ -80,7 +81,7 @@ function createConsentDialog(): {
   });
 
   const requestConsent = (cfg: ShareConfig): Promise<boolean> => {
-    const preset = MODE_PRESETS[cfg.mode];
+    const preset = MODE_PRESETS[toDemoMode(cfg.mode)];
     summaryEl.textContent = `You requested "${preset.label}" (αL = ${cfg.alphaL.toFixed(2)}, αC = ${cfg.alphaC.toFixed(2)}). Please confirm before activating luminance modulation:`;
 
     if (pendingResolve) {
@@ -116,7 +117,7 @@ function buildThreatModelSection(): HTMLElement {
   const sub = document.createElement('p');
   sub.className = 'pf-panel-subtitle';
   sub.textContent =
-    'Transparent breakdown of what temporal visual cryptography, hardened WebGL2, forensic watermarking, and Hardware DRM can and cannot stop.';
+    'Transparent breakdown of what temporal visual cryptography, hardened WebGL2, instant local blackout shields, and Hardware DRM can and cannot stop — on desktop, screen recorders, and mobile.';
   titleWrap.append(title, sub);
 
   const badge = document.createElement('span');
@@ -135,7 +136,7 @@ function buildThreatModelSection(): HTMLElement {
   for (const heading of [
     'Attack Vector',
     'Temporal Visual Crypto Alone',
-    '+ WebGL2 / DRM / Forensic Layers',
+    '+ WebGL2 / Local Blackout / DRM Layers',
     'Honest Reality & Limitations',
   ]) {
     const th = document.createElement('th');
