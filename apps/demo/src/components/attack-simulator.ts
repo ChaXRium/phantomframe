@@ -2,7 +2,7 @@ import type { SessionInitResponse } from '@phantomframe/shared';
 import { reconstructLinearAverage } from '@phantomframe/perception';
 import { inspectIsoBoxes } from '@phantomframe/drm';
 import type { PhantomFrameViewer, ViewerStatus } from '@phantomframe/client-sdk';
-import { computeMeanRgbDelta, formatIsoBoxTree } from '../demo-helpers.js';
+import { computeMeanRgbDelta, formatBlackoutLatency, formatIsoBoxTree } from '../demo-helpers.js';
 
 export interface AttackSimulatorOptions {
   container: HTMLElement;
@@ -119,7 +119,7 @@ export class AttackSimulatorController {
     const ssDesc = document.createElement('p');
     ssDesc.className = 'pf-sim-desc';
     ssDesc.textContent =
-      'Captures individual WebGL2 share frames via the opt-in diagnostic hook and compares a single OS screenshot frame against exact sRGB→Linear→Mean→sRGB Talbot–Plateau retinal fusion.';
+      'Captures individual WebGL2 share frames via the opt-in diagnostic hook and compares a single OS screenshot frame (optical chromatic / micro-STBN / zero-leakage corruption) against exact sRGB→Linear→Mean→sRGB Talbot–Plateau retinal fusion, which stays clean and legible.';
     ssInfo.append(ssTitle, ssDesc);
 
     const ssActions = document.createElement('div');
@@ -252,7 +252,7 @@ export class AttackSimulatorController {
     const trapDesc = document.createElement('p');
     trapDesc.className = 'pf-sim-desc';
     trapDesc.textContent =
-      'Invokes trapped canvas.toDataURL() and gl.readPixels() on the closed Shadow DOM canvas and forwards tamper telemetry to /api/telemetry (note: readPixels triggers server-side 0x06 REVOKE).';
+      'Invokes trapped canvas.toDataURL() and gl.readPixels() on the closed Shadow DOM canvas. The viewer locks out locally with an instant < 1 ms GPU blackout without waiting on a server round trip; tamper telemetry is forwarded asynchronously to /api/telemetry (readPixels also triggers server-side 0x06 REVOKE).';
     trapInfo.append(trapTitle, trapDesc);
     trapHead.appendChild(trapInfo);
 
@@ -417,7 +417,7 @@ export class AttackSimulatorController {
       drawRgbaToCanvas(this.fusedCanvasEl, share0, width, height);
       this.fusedCaptionEl.textContent = 'Single static frame (Safe Static Mode)';
       this.screenshotMetricsEl.textContent =
-        'Safe Static Mode uses 1 static frame (zero temporal modulation) — switch to Chromatic Metamer, Spatial-Temporal Split, Watermark Cancel, or Zero-Leakage Crypto to see single-frame distortion vs. retinal fusion.';
+        'Safe Static Mode uses 1 static frame (zero temporal modulation) — switch to Chromatic Metamer, Spatial-Temporal Split, or Zero-Leakage Crypto to see single-frame distortion vs. retinal fusion.';
     }
   }
 
@@ -455,6 +455,9 @@ export class AttackSimulatorController {
         `Tamper Event    : ${res.tamperEvent.type} @ ${new Date(res.tamperEvent.timestamp).toISOString()}`,
       );
     }
+    lines.push(
+      `Local Lockout   : ${formatBlackoutLatency(status.lastBlackoutLatencyMs)} — instant < 1 ms, no server RTT wait`,
+    );
     lines.push(
       `Server Telemetry: Dispatched asynchronously via WS 0x07 / POST /api/telemetry (Session: ${status.sessionId ?? 'offline'})`,
     );

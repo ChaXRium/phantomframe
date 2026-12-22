@@ -6,12 +6,12 @@ This document describes PhantomFrame's defense-in-depth security model, photosen
 
 ## 1. Defense-in-Depth Architecture
 
-PhantomFrame intentionally avoids relying on any single browser feature. Protection is layered across five independent boundaries:
+PhantomFrame intentionally avoids relying on any single browser feature. Protection is layered across five independent boundaries (the optical layer is clean and text-free — no text or mark is ever stamped onto the artwork):
 
 1. **Server-Side Optical & Forensic Preparation (`@phantomframe/server`, `@phantomframe/perception`)**
    - Source imagery is never served as a static `<img>` URL or plain PNG/JPEG response.
-   - Before share splitting, a **persistent invisible spatial forensic watermark** tied to the ephemeral session ID (`embedForensicWatermark`) is embedded into the base linear-light image $L'$.
-   - The server splits $L'$ into complementary temporal shares in exact linear light, scrambles each share into a per-session `8×8` tile permutation (`scrambleRgbaTiles`), and masks chunks with a session-bound XOR keystream before transmitting over binary WebSocket (`/ws/stream`) or authenticated HTTP fallback (`/api/stream/*`).
+   - Asset linear-light RGB is cached once at registration, and splitting uses pre-computed sRGB LUTs (`SRGB_U8_TO_LINEAR`, `LINEAR_TO_SRGB_U8`), keeping the server split at a few milliseconds.
+   - The server splits $L'$ into complementary temporal shares in exact linear light, scrambles each share into a per-session `8×8` tile permutation (`scrambleRgbaTiles`), and masks chunks with a session-bound XOR keystream (after `deflate-raw` compression, flagged by `FRAME_FLAG_COMPRESSED`) before transmitting over binary WebSocket (`/ws/stream`) or authenticated HTTP fallback (`/api/stream/*`).
    - Naive scrapers hitting `/api/decoy/:assetId.png` always receive a procedural decoy PNG; crawlers touching `/api/honeypot/:token.png` have their IP flagged in `BotGuard` and blocked from future sessions.
 
 2. **Hardened WebGL2 Rendering (`@phantomframe/client-sdk`)**
@@ -21,7 +21,8 @@ PhantomFrame intentionally avoids relying on any single browser feature. Protect
    - **Invariant:** The clean, unscrambled, reconstructed image never exists in JS memory, DOM, `<img>`, Blob URL, Canvas2D, or any single composited WebGL2 frame.
 
 3. **Runtime Blackout Shield & Extraction Guardrails (`@phantomframe/client-sdk`)**
-   - `BlackoutShield` immediately blanks the rendering stage on `visibilitychange`, `window.blur`, `beforeprint`, and `PrintScreen` / OS capture hotkey events (with timed cooldown).
+   - `BlackoutShield` immediately blanks the rendering stage on `visibilitychange`, `window.blur`, `beforeprint`, and `PrintScreen` / OS capture hotkey events (with timed cooldown). The blackout is **local and synchronous** (`< 1 ms` GPU `#000` clear + flush, 0 ms server wait); the server is notified asynchronously.
+   - A **50 ms focus watchdog** (`document.hasFocus()` + Picture-in-Picture) and an expanded recorder hotkey set (`Win+Shift+S`, `Win+Alt+R`, `Win+G`, `Cmd+Shift+3/4/5`, `Alt+F9`, …) cover background screen recorders (OBS, Game Bar, Snipping Tool Video).
    - `installCanvasGuardrails` installs non-configurable traps on `toDataURL`, `toBlob`, `captureStream`, and `gl.readPixels` that return blank/zeroed output or throw `SecurityError`, emitting `TamperEvent` telemetry to `/api/telemetry` and binary WS opcode `0x07 CLIENT_TELEMETRY`.
    - On severe tamper events (`readPixels`, `captureStream`, `headlessDetected`) or when tamper count reaches `>= 3`, the server immediately revokes the session and pushes binary frame `0x06 REVOKE`, blanking the client stage and halting delivery.
 
@@ -30,7 +31,7 @@ PhantomFrame intentionally avoids relying on any single browser feature. Protect
    - Ships production-ready pluggable adapters for **Widevine**, **PlayReady**, and **FairPlay**, plus a zero-dependency **ClearKey** adapter for local verification and automated CI testing.
 
 5. **Per-Session Forensic Attribution**
-   - Even if an adversary captures and averages multiple frames (e.g., via OBS or a long-exposure camera), the persistent spatial forensic watermark survives linear-light averaging and can be correlated back to the issuing session (`detectForensicWatermarkScore`).
+   - Every session carries a server-issued `forensicTag` and an HMAC-bound session ID, so leaked material can be correlated to the issuing session through server logs and telemetry. There is no visible or embedded mark in the artwork itself.
 
 ---
 
@@ -58,11 +59,22 @@ PhantomFrame is explicit about what client-side JavaScript protections **cannot*
 
 - **A determined local attacker controls their browser process.** Using DevTools breakpoints, browser extensions, modified Chromium builds, or OS-level GPU memory inspection, a skilled adversary can hook `requestAnimationFrame`, inspect WebSocket binary frames after decryption, override prototype methods before page scripts load, or dump GPU textures.
 - **Role of JS guardrails:** Closed Shadow DOM, `preserveDrawingBuffer: false`, canvas/WebGL traps, and `BlackoutShield` raise the cost dramatically against casual screenshots, browser extensions, DOM scrapers, and standard headless automation — they are **not** a substitute for server-side access control or Hardware DRM.
-- **Server-Side Share Generation:** Moving share splitting, tile scrambling, and forensic watermark embedding to the server ensures raw unsplit artwork never traverses the wire or enters browser JS memory.
+- **Server-Side Share Generation:** Moving share splitting and tile scrambling to the server ensures raw unsplit artwork never traverses the wire or enters browser JS memory.
 
 ---
 
-## 4. Hardware DRM vs. Software DRM & ClearKey Realities
+## 4. Anti-Recording & Mobile Shield Architecture
+
+These runtime shields (`PhantomFrameViewer.setAttentionLock / setTouchHoldReveal / setAperture / setRandomizedPhase`) shrink the capture window. They are **mitigations, not guarantees**:
+
+- **Windows screenshots (`Win+Shift+S`, `PrtSc`):** the hotkey / focus loss triggers an instant `< 1 ms` local GPU blackout; a frame that still gets captured is a single corrupted share.
+- **Background screen recording (OBS, Game Bar, Snipping Tool Video):** focus watchdog + recorder hotkeys + **Attention-Lock** (blacks out when the pointer leaves the viewport toward the recorder) + **Optical Aperture** (only a small lens is rendered) + **Randomized Phase** (zero-DC balanced pair shuffle aliasing 30/60 fps capture). True OS-compositor blackout while the tab stays focused requires **Hardware DRM** (PlayReady SL3000 / FairPlay / Widevine L1).
+- **Mobile screenshots (iOS / Android):** the OS captures the framebuffer without firing any JavaScript pre-event. **Touch-Hold Reveal** keeps the stage `#000` until a single finger presses, and release / `touchcancel` / multi-touch / resize blacks out in `< 1 ms` with zero server lag; the Optical Aperture lens follows the finger (`touch-action: none` prevents scrolling); 120 Hz ProMotion / OLED panels give the strongest temporal split. Mobile Hardware DRM (FairPlay / Widevine L1) is the only way to blank the OS capture.
+- **Fixed-rate aliasing is probabilistic.** A recorder at a high or adaptive frame rate that averages frames still recovers the image (see section 6).
+
+---
+
+## 5. Hardware DRM vs. Software DRM & ClearKey Realities
 
 The **only** browser mechanism capable of instructing the operating system compositor to black out native screenshots, Snipping Tool, OBS, and `getDisplayMedia()` is an `<video>` element backed by **hardware-enforced EME** (TEE / Protected Media Path / Secure Enclave + HDCP):
 
@@ -76,14 +88,14 @@ The **only** browser mechanism capable of instructing the operating system compo
 
 ---
 
-## 5. The Analog Hole & Multi-Frame Averaging
+## 6. The Analog Hole & Multi-Frame Averaging
 
-- **Multi-Frame Digital Capture (OBS / `ffmpeg`):** Averaging $N$ consecutive frames in linear light mathematically recovers $L'$ by the Talbot–Plateau law. Only Hardware DRM prevents multi-frame OS capture; on non-DRM browsers, PhantomFrame relies on **persistent invisible forensic watermarking** to attribute leaked reconstructions.
-- **Physical Cameras:** Fast-shutter cameras ($\le 1/120\text{ s}$) frequently capture degraded individual shares and revealed temporal watermarks (even where Hardware DRM is ineffective). Long-exposure cameras ($\ge 1/15\text{ s}$) integrate light like the human retina — a fundamental law of physics. Persistent forensic watermarking remains active as the attribution layer.
+- **Multi-Frame Digital Capture (OBS / `ffmpeg`):** Averaging $N$ consecutive frames in linear light mathematically recovers $L'$ by the Talbot–Plateau law. Only Hardware DRM prevents multi-frame OS capture; on non-DRM browsers, PhantomFrame raises the cost with randomized phase, the optical aperture and the instant local blackout, and relies on server-side session binding (`forensicTag`) for attribution.
+- **Physical Cameras:** Fast-shutter cameras ($\le 1/120\text{ s}$) frequently capture degraded individual shares (even where Hardware DRM is ineffective). Long-exposure cameras ($\ge 1/15\text{ s}$) integrate light like the human retina — a fundamental law of physics.
 
 ---
 
-## 6. Deployment Recommendations for Production
+## 7. Deployment Recommendations for Production
 
 If deploying PhantomFrame in production:
 1. Supply a high-entropy `SESSION_SECRET` (at least 32 random bytes) rather than relying on the ephemeral dev secret.
@@ -94,7 +106,7 @@ If deploying PhantomFrame in production:
 
 ---
 
-## 7. Responsible Vulnerability Disclosure
+## 8. Responsible Vulnerability Disclosure
 
 If you discover a security vulnerability, photosensitivity safety bypass, or cryptographic flaw in PhantomFrame:
 

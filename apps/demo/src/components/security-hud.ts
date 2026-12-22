@@ -2,7 +2,14 @@ import type { DrmCapabilityReport } from '@phantomframe/shared';
 import { getMaxAlphaLForBucket } from '@phantomframe/perception';
 import { probeDrmCapabilities } from '@phantomframe/drm';
 import type { ViewerStatus } from '@phantomframe/client-sdk';
-import { formatTime } from '../demo-helpers.js';
+import {
+  buildShieldPills,
+  formatBlackoutLatency,
+  formatServerSplitTime,
+  formatTime,
+  formatWirePayload,
+  type ShieldPillState,
+} from '../demo-helpers.js';
 
 export interface SecurityHudOptions {
   container: HTMLElement;
@@ -26,6 +33,10 @@ export class SecurityHudController {
   private transportSubEl!: HTMLElement;
   private sessionValEl!: HTMLElement;
   private forensicValEl!: HTMLElement;
+  private splitTimeValEl!: HTMLElement;
+  private wirePayloadValEl!: HTMLElement;
+  private blackoutLatencyValEl!: HTMLElement;
+  private shieldPillsEl!: HTMLElement;
   private tamperCountEl!: HTMLElement;
   private tamperLogEl!: HTMLElement;
 
@@ -96,6 +107,14 @@ export class SecurityHudController {
       ? `Epoch #${status.epoch} · WebGL2 Hardened Context`
       : 'WebGL2 unavailable in this browser';
 
+    // Hosted performance & zero-lag telemetry
+    this.splitTimeValEl.textContent = status.wireStats
+      ? formatServerSplitTime(status.wireStats.serverSplitMs)
+      : '—';
+    this.wirePayloadValEl.textContent = formatWirePayload(status.wireStats);
+    this.blackoutLatencyValEl.textContent = formatBlackoutLatency(status.lastBlackoutLatencyMs);
+    this.renderShieldPills(status);
+
     // Active Session ID & Forensic Tag
     this.sessionValEl.textContent = status.sessionId ?? '— (no active session)';
     this.forensicValEl.textContent = status.forensicTag
@@ -105,6 +124,34 @@ export class SecurityHudController {
     // Tamper Event Log
     this.tamperCountEl.textContent = `${status.tamperEvents.length} event${status.tamperEvents.length === 1 ? '' : 's'}`;
     this.renderTamperLog(status);
+  }
+
+  private renderShieldPills(status: ShieldPillState): void {
+    this.shieldPillsEl.innerHTML = '';
+    for (const pill of buildShieldPills(status)) {
+      const el = document.createElement('span');
+      el.className = pill.active ? 'pf-pill pf-pill--emerald' : 'pf-pill';
+      el.dataset.shield = pill.id;
+      el.dataset.active = String(pill.active);
+      el.textContent = pill.label;
+      this.shieldPillsEl.appendChild(el);
+    }
+  }
+
+  private makePerfRow(label: string, hint: string): { row: HTMLElement; value: HTMLElement } {
+    const row = document.createElement('div');
+    row.className = 'pf-perf-row';
+    const labelEl = document.createElement('span');
+    labelEl.className = 'pf-metric-label';
+    labelEl.textContent = label;
+    const value = document.createElement('span');
+    value.className = 'pf-perf-value mono';
+    value.textContent = '—';
+    const hintEl = document.createElement('span');
+    hintEl.className = 'pf-metric-sub';
+    hintEl.textContent = hint;
+    row.append(labelEl, value, hintEl);
+    return { row, value };
   }
 
   private renderDrmSection(report: DrmCapabilityReport): void {
@@ -193,7 +240,7 @@ export class SecurityHudController {
     title.textContent = 'Security Telemetry HUD';
     const sub = document.createElement('p');
     sub.className = 'pf-panel-subtitle';
-    sub.textContent = 'Real-time cadence, WCAG safety guard, EME probe & tamper feed';
+    sub.textContent = 'Real-time cadence, performance, shield state, WCAG safety guard, EME probe & tamper feed';
     titleWrap.append(title, sub);
 
     this.tierPillEl = document.createElement('span');
@@ -295,9 +342,40 @@ export class SecurityHudController {
     this.forensicValEl.textContent = 'Forensic Tag: —';
     sessionCard.append(sessionLabel, this.sessionValEl, this.forensicValEl);
 
-    grid.append(hzCard, dropCard, drmCard, transportCard, sessionCard);
+    // 6. Hosted Performance & Zero-Lag Telemetry card
+    const perfCard = document.createElement('div');
+    perfCard.className = 'pf-metric-card pf-metric-card--wide';
+    const perfLabel = document.createElement('span');
+    perfLabel.className = 'pf-metric-label';
+    perfLabel.textContent = 'Hosted Performance & Zero-Lag Telemetry';
+    const split = this.makePerfRow('Server Split Time', 'EOTF LUTs + cached linear assets');
+    this.splitTimeValEl = split.value;
+    const wire = this.makePerfRow('Compressed Wire Payload', 'wire / raw shares (deflate-raw)');
+    this.wirePayloadValEl = wire.value;
+    const blackout = this.makePerfRow('Client Blackout Latency', 'local GPU #000 wipe, no server round trip');
+    this.blackoutLatencyValEl = blackout.value;
+    this.blackoutLatencyValEl.textContent = formatBlackoutLatency(null);
+    perfCard.append(perfLabel, split.row, wire.row, blackout.row);
 
-    // 6. Live Tamper Event Log
+    // 7. Active Shield pills
+    const shieldCard = document.createElement('div');
+    shieldCard.className = 'pf-metric-card pf-metric-card--wide';
+    const shieldLabel = document.createElement('span');
+    shieldLabel.className = 'pf-metric-label';
+    shieldLabel.textContent = 'Active Shields';
+    this.shieldPillsEl = document.createElement('div');
+    this.shieldPillsEl.className = 'pf-shield-pills';
+    shieldCard.append(shieldLabel, this.shieldPillsEl);
+    this.renderShieldPills({
+      attentionLock: false,
+      touchHoldReveal: false,
+      apertureEnabled: false,
+      randomizedPhase: true,
+    });
+
+    grid.append(hzCard, dropCard, perfCard, shieldCard, drmCard, transportCard, sessionCard);
+
+    // 8. Live Tamper Event Log
     const logWrap = document.createElement('div');
     const logHead = document.createElement('div');
     logHead.className = 'pf-field-label';

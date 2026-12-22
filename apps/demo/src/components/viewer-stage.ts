@@ -1,11 +1,18 @@
-import type { AssetInfo, ProtectionMode, ShareConfig, TamperEvent } from '@phantomframe/shared';
+import type { AssetInfo, ShareConfig, TamperEvent } from '@phantomframe/shared';
 import { getMaxAlphaLForBucket, requiresConsentGate } from '@phantomframe/perception';
 import { PhantomFrameViewer, type ViewerStatus } from '@phantomframe/client-sdk';
 import {
+  APERTURE_RADIUS_DEFAULT,
+  APERTURE_RADIUS_MAX,
+  APERTURE_RADIUS_MIN,
   MODE_ORDER,
   MODE_PRESETS,
   OFFLINE_FALLBACK_ASSETS,
   buildInitialShareConfig,
+  clampApertureRadius,
+  stageTouchAction,
+  toDemoMode,
+  type DemoProtectionMode,
 } from '../demo-helpers.js';
 
 export interface ViewerStageOptions {
@@ -30,7 +37,8 @@ export class ViewerStageController {
   private config: ShareConfig;
   private serverOffline = false;
   private consentGranted = false;
-  private watermarkTimer: number | null = null;
+  private touchHoldTouchedByUser = false;
+  private touchDefaultApplied = false;
 
   // DOM references
   private assetStripEl!: HTMLElement;
@@ -50,8 +58,14 @@ export class ViewerStageController {
   private alphaLHintEl!: HTMLElement;
   private alphaCInputEl!: HTMLInputElement;
   private alphaCValEl!: HTMLElement;
-  private watermarkInputEl!: HTMLInputElement;
-  private watermarkFieldEl!: HTMLElement;
+  private stageFrameEl!: HTMLElement;
+  private attentionToggleEl!: HTMLInputElement;
+  private touchHoldToggleEl!: HTMLInputElement;
+  private apertureToggleEl!: HTMLInputElement;
+  private apertureRadiusEl!: HTMLInputElement;
+  private apertureRadiusValEl!: HTMLElement;
+  private phaseToggleEl!: HTMLInputElement;
+  private touchHoldHintEl!: HTMLElement;
   private shareCountSelectEl!: HTMLSelectElement;
   private shareCountFieldEl!: HTMLElement;
 
@@ -132,10 +146,6 @@ export class ViewerStageController {
   }
 
   destroy(): void {
-    if (this.watermarkTimer !== null) {
-      window.clearTimeout(this.watermarkTimer);
-      this.watermarkTimer = null;
-    }
     this.viewer.destroy();
   }
 
@@ -240,6 +250,7 @@ export class ViewerStageController {
     this.revokedOverlayEl.append(revokedTitle, this.revokedReasonEl, newSessionBtn);
 
     stageFrame.append(this.viewerMountEl, this.blackoutOverlayEl, this.revokedOverlayEl);
+    this.stageFrameEl = stageFrame;
 
     // Protection Controls Grid
     const controlsGrid = document.createElement('div');
@@ -264,7 +275,7 @@ export class ViewerStageController {
       this.modeSelectEl.appendChild(opt);
     }
     this.modeSelectEl.addEventListener('change', () => {
-      void this.handleModeSelect(this.modeSelectEl.value as ProtectionMode);
+      void this.handleModeSelect(this.modeSelectEl.value as DemoProtectionMode);
     });
     modeField.append(modeLabel, this.modeSelectEl);
 
@@ -330,45 +341,6 @@ export class ViewerStageController {
     alphaCHint.textContent = 'Rec.709 isoluminant Blue–Yellow S-cone axis (ΔY = 0)';
     alphaCField.append(alphaCLabel, this.alphaCInputEl, alphaCHint);
 
-    // Custom Temporal Watermark text
-    this.watermarkFieldEl = document.createElement('div');
-    this.watermarkFieldEl.className = 'pf-field';
-    const wmLabel = document.createElement('label');
-    wmLabel.className = 'pf-field-label';
-    wmLabel.htmlFor = 'pf-watermark-input';
-    wmLabel.textContent = 'Temporal Watermark Text';
-
-    const wmRow = document.createElement('div');
-    wmRow.className = 'pf-inline-row';
-    this.watermarkInputEl = document.createElement('input');
-    this.watermarkInputEl.id = 'pf-watermark-input';
-    this.watermarkInputEl.type = 'text';
-    this.watermarkInputEl.className = 'pf-input';
-    this.watermarkInputEl.maxLength = 64;
-    this.watermarkInputEl.placeholder = 'e.g. CONFIDENTIAL · USER #4821';
-    this.watermarkInputEl.addEventListener('input', () => {
-      if (this.watermarkTimer !== null) {
-        window.clearTimeout(this.watermarkTimer);
-      }
-      this.watermarkTimer = window.setTimeout(() => {
-        void this.applyWatermarkText();
-      }, 420);
-    });
-
-    const wmApplyBtn = document.createElement('button');
-    wmApplyBtn.type = 'button';
-    wmApplyBtn.className = 'pf-btn pf-btn--sm';
-    wmApplyBtn.textContent = 'Apply';
-    wmApplyBtn.addEventListener('click', () => {
-      void this.applyWatermarkText();
-    });
-    wmRow.append(this.watermarkInputEl, wmApplyBtn);
-
-    const wmHint = document.createElement('span');
-    wmHint.className = 'pf-field-hint';
-    wmHint.textContent = 'Cancels in live view; stamps onto single-frame captures.';
-    this.watermarkFieldEl.append(wmLabel, wmRow, wmHint);
-
     // Share count selector (for zero-leakage-crypto)
     this.shareCountFieldEl = document.createElement('div');
     this.shareCountFieldEl.className = 'pf-field';
@@ -401,9 +373,10 @@ export class ViewerStageController {
       modeField,
       alphaLField,
       alphaCField,
-      this.watermarkFieldEl,
       this.shareCountFieldEl,
     );
+
+    const shieldPanel = this.buildShieldControls();
 
     this.modeDescEl = document.createElement('p');
     this.modeDescEl.className = 'pf-mode-desc';
@@ -413,6 +386,7 @@ export class ViewerStageController {
       this.cutoffBannerEl,
       this.assetStripEl,
       stageFrame,
+      shieldPanel,
       controlsGrid,
       this.modeDescEl,
     );
@@ -421,12 +395,183 @@ export class ViewerStageController {
     this.container.appendChild(panel);
   }
 
+  private buildToggle(
+    id: string,
+    title: string,
+    hint: string,
+    onChange: (checked: boolean) => void,
+  ): { row: HTMLLabelElement; input: HTMLInputElement; hint: HTMLElement } {
+    const row = document.createElement('label');
+    row.className = 'pf-toggle';
+    row.htmlFor = id;
+
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.id = id;
+    input.className = 'pf-toggle-input';
+    input.setAttribute('role', 'switch');
+    input.addEventListener('change', () => onChange(input.checked));
+
+    const track = document.createElement('span');
+    track.className = 'pf-toggle-track';
+    track.setAttribute('aria-hidden', 'true');
+
+    const text = document.createElement('span');
+    text.className = 'pf-toggle-text';
+    const titleEl = document.createElement('span');
+    titleEl.className = 'pf-toggle-title';
+    titleEl.textContent = title;
+    const hintEl = document.createElement('span');
+    hintEl.className = 'pf-field-hint';
+    hintEl.textContent = hint;
+    text.append(titleEl, hintEl);
+
+    row.append(input, track, text);
+    return { row, input, hint: hintEl };
+  }
+
+  private buildShieldControls(): HTMLElement {
+    const wrap = document.createElement('div');
+    wrap.className = 'pf-shield-panel';
+    wrap.setAttribute('role', 'group');
+    wrap.setAttribute('aria-label', 'Anti-Recording & Mobile Shield Controls');
+
+    const head = document.createElement('div');
+    head.className = 'pf-field-label';
+    const headTitle = document.createElement('span');
+    headTitle.textContent = 'Anti-Recording & Mobile Shield';
+    const headBadge = document.createElement('span');
+    headBadge.className = 'pf-pill pf-pill--emerald';
+    headBadge.textContent = '< 1 ms LOCAL BLACKOUT';
+    head.append(headTitle, headBadge);
+
+    const grid = document.createElement('div');
+    grid.className = 'pf-shield-grid';
+
+    const attention = this.buildToggle(
+      'pf-attention-lock',
+      'Attention-Lock (Pointer-Leave Blackout)',
+      'Instant < 1 ms #000 GPU wipe whenever the cursor leaves the viewport to reach a screen recorder.',
+      (checked) => this.setShieldFlag('attentionLock', checked),
+    );
+    this.attentionToggleEl = attention.input;
+
+    const touch = this.buildToggle(
+      'pf-touch-hold',
+      'Touch-Hold Reveal (Mobile Shield)',
+      'Image shows only while a finger is pressed; release / cancel blacks out in < 1 ms. Defaults ON for touch devices.',
+      (checked) => {
+        this.touchHoldTouchedByUser = true;
+        this.setShieldFlag('touchHoldReveal', checked);
+      },
+    );
+    this.touchHoldToggleEl = touch.input;
+    this.touchHoldHintEl = touch.hint;
+
+    const aperture = this.buildToggle(
+      'pf-aperture',
+      'Optical Aperture Lens',
+      'Only a small circular lens following your cursor / finger is rendered; the rest stays #000.',
+      (checked) => this.setShieldFlag('apertureEnabled', checked),
+    );
+    this.apertureToggleEl = aperture.input;
+
+    const phase = this.buildToggle(
+      'pf-phase-shuffle',
+      'Anti-Recording Phase Shuffle',
+      'Zero-DC balanced pair shuffle aliases 30/60 fps screen recorders.',
+      (checked) => this.setShieldFlag('randomizedPhase', checked),
+    );
+    this.phaseToggleEl = phase.input;
+
+    // Aperture radius slider
+    const radiusField = document.createElement('div');
+    radiusField.className = 'pf-field pf-shield-radius';
+    const radiusLabel = document.createElement('label');
+    radiusLabel.className = 'pf-field-label';
+    radiusLabel.htmlFor = 'pf-aperture-radius';
+    const radiusTitle = document.createElement('span');
+    radiusTitle.textContent = 'Aperture Lens Radius';
+    this.apertureRadiusValEl = document.createElement('span');
+    this.apertureRadiusValEl.className = 'pf-field-val';
+    radiusLabel.append(radiusTitle, this.apertureRadiusValEl);
+
+    this.apertureRadiusEl = document.createElement('input');
+    this.apertureRadiusEl.id = 'pf-aperture-radius';
+    this.apertureRadiusEl.type = 'range';
+    this.apertureRadiusEl.className = 'pf-range';
+    this.apertureRadiusEl.min = String(APERTURE_RADIUS_MIN);
+    this.apertureRadiusEl.max = String(APERTURE_RADIUS_MAX);
+    this.apertureRadiusEl.step = '0.01';
+    this.apertureRadiusEl.value = String(APERTURE_RADIUS_DEFAULT);
+    this.apertureRadiusEl.addEventListener('input', () => {
+      const radius = clampApertureRadius(Number(this.apertureRadiusEl.value));
+      this.apertureRadiusValEl.textContent = radius.toFixed(2);
+      this.config = { ...this.config, apertureRadius: radius };
+      this.viewer.setAperture(Boolean(this.config.apertureEnabled), radius);
+    });
+    radiusField.append(radiusLabel, this.apertureRadiusEl);
+
+    grid.append(attention.row, touch.row, aperture.row, phase.row, radiusField);
+    wrap.append(head, grid);
+    return wrap;
+  }
+
+  private setShieldFlag(
+    flag: 'attentionLock' | 'touchHoldReveal' | 'apertureEnabled' | 'randomizedPhase',
+    enabled: boolean,
+  ): void {
+    this.config = { ...this.config, [flag]: enabled };
+    switch (flag) {
+      case 'attentionLock':
+        this.viewer.setAttentionLock(enabled);
+        break;
+      case 'touchHoldReveal':
+        this.viewer.setTouchHoldReveal(enabled);
+        break;
+      case 'apertureEnabled':
+        this.viewer.setAperture(
+          enabled,
+          clampApertureRadius(this.config.apertureRadius ?? APERTURE_RADIUS_DEFAULT),
+        );
+        break;
+      case 'randomizedPhase':
+        this.viewer.setRandomizedPhase(enabled);
+        break;
+    }
+    this.syncShieldControls();
+  }
+
+  private syncShieldControls(): void {
+    this.attentionToggleEl.checked = Boolean(this.config.attentionLock);
+    this.touchHoldToggleEl.checked = Boolean(this.config.touchHoldReveal);
+    this.apertureToggleEl.checked = Boolean(this.config.apertureEnabled);
+    this.phaseToggleEl.checked = this.config.randomizedPhase !== false;
+    const radius = clampApertureRadius(this.config.apertureRadius ?? APERTURE_RADIUS_DEFAULT);
+    this.apertureRadiusEl.value = String(radius);
+    this.apertureRadiusValEl.textContent = radius.toFixed(2);
+    this.apertureRadiusEl.disabled = !this.config.apertureEnabled;
+
+    // Finger drags must move the optical lens / hold-reveal instead of scrolling the page.
+    const touchAction = stageTouchAction(
+      Boolean(this.config.touchHoldReveal),
+      Boolean(this.config.apertureEnabled),
+    );
+    this.stageFrameEl.dataset.touchLock = touchAction === 'none' ? 'true' : 'false';
+    this.stageFrameEl.style.touchAction = touchAction;
+  }
+
   private mountViewer(reducedMotion: boolean): void {
     this.viewer = new PhantomFrameViewer(this.viewerMountEl, {
       apiBaseUrl: '',
       allowDiagnosticFreeze: true,
       safeMode: this.config.safeMode,
       reducedMotion,
+      attentionLock: this.config.attentionLock,
+      touchHoldReveal: this.config.touchHoldReveal,
+      apertureEnabled: this.config.apertureEnabled,
+      apertureRadius: this.config.apertureRadius,
+      randomizedPhase: this.config.randomizedPhase,
       onStatusChange: (status) => this.handleViewerStatus(status),
       onTamper: (ev) => this.onTamperCb?.(ev),
     });
@@ -501,7 +646,7 @@ export class ViewerStageController {
     }
   }
 
-  private async handleModeSelect(nextMode: ProtectionMode): Promise<void> {
+  private async handleModeSelect(nextMode: DemoProtectionMode): Promise<void> {
     const preset = MODE_PRESETS[nextMode];
     const nextCfg: ShareConfig = {
       ...this.config,
@@ -550,16 +695,6 @@ export class ViewerStageController {
     await this.applyConfigUpdate(nextCfg);
   }
 
-  private async applyWatermarkText(): Promise<void> {
-    const text = this.watermarkInputEl.value.trim();
-    const nextCfg: ShareConfig = {
-      ...this.config,
-      watermarkText: text.length > 0 ? text : undefined,
-    };
-    this.config = nextCfg;
-    await this.applyConfigUpdate(nextCfg);
-  }
-
   private async applyConfigUpdate(nextCfg: ShareConfig): Promise<void> {
     try {
       await this.viewer.updateConfig(nextCfg);
@@ -572,7 +707,9 @@ export class ViewerStageController {
   }
 
   private syncControlsFromConfig(): void {
-    const mode = this.config.safeMode ? 'safe-static' : this.config.mode;
+    const mode: DemoProtectionMode = this.config.safeMode
+      ? 'safe-static'
+      : toDemoMode(this.config.mode);
     const preset = MODE_PRESETS[mode];
 
     this.modeSelectEl.value = mode;
@@ -587,15 +724,26 @@ export class ViewerStageController {
     this.alphaCValEl.textContent = this.config.alphaC.toFixed(2);
     this.alphaCInputEl.disabled = mode === 'safe-static' || mode === 'drm-loop';
 
-    this.watermarkInputEl.value = this.config.watermarkText ?? '';
-    this.watermarkInputEl.disabled = mode === 'drm-loop';
-
     this.shareCountSelectEl.value = String(this.config.shareCount === 3 ? 3 : 2);
     this.shareCountSelectEl.disabled = mode !== 'zero-leakage-crypto';
     this.shareCountFieldEl.style.opacity = mode === 'zero-leakage-crypto' ? '1' : '0.58';
+
+    this.syncShieldControls();
   }
 
   private handleViewerStatus(status: ViewerStatus): void {
+    // Mobile Shield: Touch-Hold Reveal auto-defaults ON for touch devices (user choice wins afterwards).
+    if (status.isTouchDevice && this.viewer) {
+      this.touchHoldHintEl.textContent =
+        'Touch device detected — Touch-Hold Reveal is ON by default. Press & hold to reveal; release blacks out in < 1 ms.';
+      if (!this.touchDefaultApplied && !this.touchHoldTouchedByUser) {
+        this.touchDefaultApplied = true;
+        if (!status.touchHoldReveal) {
+          this.setShieldFlag('touchHoldReveal', true);
+        }
+      }
+    }
+
     // Update WCAG luminance ceiling hint from live measured bucketHz
     const maxAlphaL = getMaxAlphaLForBucket(status.safety.bucketHz);
     this.alphaLHintEl.textContent = `WCAG cap at ${status.safety.bucketHz} Hz: ${maxAlphaL.toFixed(2)} (consent gate > 0.10)`;
