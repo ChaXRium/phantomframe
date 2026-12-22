@@ -1,0 +1,10 @@
+{
+  "files": [],
+  "references": [
+    { "path": "./packages/shared" },
+    { "path": "./packages/perception" },
+    { "path": "./packages/drm" },
+    { "path": "./packages/client-sdk" },
+    { "path": "./packages/server" }
+  ]
+}

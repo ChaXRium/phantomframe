@@ -1,0 +1,25 @@
+{
+  "name": "phantomframe",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "PhantomFrame — Defense-in-depth open-source engine for un-screenshottable and un-scrapable web images",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build": "tsc -b && npm run build --workspace=@phantomframe/demo",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "vitest run",
+    "dev:server": "npm run dev --workspace=@phantomframe/server",
+    "dev:demo": "npm run dev --workspace=@phantomframe/demo"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vite": "^6.1.0",
+    "vitest": "^3.0.5"
+  }
+}
